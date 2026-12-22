@@ -1,6 +1,7 @@
 package dev.ledgerforge.ledger.api
 
 import dev.ledgerforge.ledger.service.AccountService
+import dev.ledgerforge.ledger.service.HoldService
 import dev.ledgerforge.ledger.service.TransferService
 import jakarta.validation.Valid
 import jakarta.validation.constraints.NotBlank
@@ -14,6 +15,7 @@ import org.springframework.web.bind.annotation.PostMapping
 import org.springframework.web.bind.annotation.RequestBody
 import org.springframework.web.bind.annotation.RequestHeader
 import org.springframework.web.bind.annotation.RequestMapping
+import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RestController
 import java.net.URI
 import java.util.UUID
@@ -24,6 +26,7 @@ import java.util.UUID
 class LedgerController(
     private val accountService: AccountService,
     private val transferService: TransferService,
+    private val holdService: HoldService,
 ) {
     @PostMapping("/accounts")
     fun createAccount(
@@ -47,6 +50,36 @@ class LedgerController(
     fun getStatement(
         @PathVariable id: UUID,
     ): List<StatementLineResponse> = accountService.statement(id)
+
+    @GetMapping("/accounts/{id}/holds")
+    fun listHolds(
+        @PathVariable id: UUID,
+        @RequestParam(defaultValue = "ACTIVE") status: String,
+    ): List<HoldResponse> {
+        require(status == "ACTIVE") { "Only ACTIVE holds can be listed" }
+        return holdService.listActive(id)
+    }
+
+    @PostMapping("/holds")
+    fun createHold(
+        @RequestHeader("Idempotency-Key")
+        @NotBlank
+        @Size(max = 128) idempotencyKey: String,
+        @Valid @RequestBody request: CreateHoldRequest,
+    ): ResponseEntity<HoldResponse> {
+        val hold = holdService.create(idempotencyKey, request)
+        return ResponseEntity.created(URI.create("/api/v1/holds/${hold.id}")).body(hold)
+    }
+
+    @GetMapping("/holds/{id}")
+    fun getHold(
+        @PathVariable id: UUID,
+    ): HoldResponse = holdService.get(id)
+
+    @PostMapping("/holds/{id}/release")
+    fun releaseHold(
+        @PathVariable id: UUID,
+    ): HoldResponse = holdService.release(id)
 
     @PostMapping("/transfers")
     fun transfer(

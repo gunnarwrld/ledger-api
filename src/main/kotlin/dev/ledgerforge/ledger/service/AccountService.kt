@@ -16,6 +16,7 @@ import dev.ledgerforge.ledger.domain.PostingDraft
 import dev.ledgerforge.ledger.domain.PostingSide
 import dev.ledgerforge.ledger.domain.SystemCashAccountCreationRaceException
 import dev.ledgerforge.ledger.persistence.AccountRepository
+import dev.ledgerforge.ledger.persistence.HoldRepository
 import dev.ledgerforge.ledger.persistence.JournalEntryRepository
 import dev.ledgerforge.ledger.persistence.PostingRepository
 import org.springframework.dao.DataIntegrityViolationException
@@ -23,6 +24,7 @@ import org.springframework.dao.TransientDataAccessException
 import org.springframework.data.domain.PageRequest
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
+import java.time.Clock
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.UUID
@@ -32,6 +34,8 @@ class AccountService(
     private val creation: AccountCreationTransaction,
     private val accounts: AccountRepository,
     private val postings: PostingRepository,
+    private val holds: HoldRepository,
+    private val clock: Clock,
 ) {
     fun create(request: CreateAccountRequest): AccountResponse {
         var last: RuntimeException? = null
@@ -54,12 +58,16 @@ class AccountService(
     }
 
     @Transactional(readOnly = true)
-    fun get(id: UUID): AccountResponse = AccountResponse.from(requireAccount(id))
+    fun get(id: UUID): AccountResponse {
+        val account = requireAccount(id)
+        return AccountResponse.from(account, heldMinor(account.id))
+    }
 
     @Transactional(readOnly = true)
     fun balance(id: UUID): BalanceResponse {
         val account = requireAccount(id)
-        return BalanceResponse(account.id, account.currencyCode, account.balanceMinor)
+        val held = heldMinor(account.id)
+        return BalanceResponse(account.id, account.currencyCode, account.balanceMinor, held, account.balanceMinor - held)
     }
 
     @Transactional(readOnly = true)
@@ -73,6 +81,9 @@ class AccountService(
     }
 
     private fun requireAccount(id: UUID): Account = accounts.findById(id).orElseThrow { AccountNotFoundException(id) }
+
+    private fun heldMinor(accountId: UUID): Long =
+        holds.sumUnexpiredActiveRemaining(accountId, clock.instant().truncatedTo(ChronoUnit.MICROS))
 }
 
 @Service

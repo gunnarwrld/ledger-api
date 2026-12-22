@@ -80,6 +80,103 @@ paths:
                   $ref: '#/components/schemas/StatementLine'
         '404':
           $ref: '#/components/responses/NotFound'
+  /api/v1/accounts/{id}/holds:
+    get:
+      operationId: listAccountHolds
+      summary: List active holds for a wallet
+      parameters:
+        - $ref: '#/components/parameters/AccountId'
+        - in: query
+          name: status
+          schema:
+            type: string
+            enum: [ACTIVE]
+            default: ACTIVE
+      responses:
+        '200':
+          description: Active holds, newest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Hold'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/holds:
+    post:
+      operationId: createHold
+      summary: Reserve available funds on a wallet
+      description: Requires a stable Idempotency-Key. Creating a hold does not post a journal entry.
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateHoldRequest'
+      responses:
+        '201':
+          description: Hold created, or the original hold replayed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Hold'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Idempotency key was used for a different request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          description: Insufficient available funds or hold limit exceeded
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/holds/{id}:
+    get:
+      operationId: getHold
+      summary: Read a hold
+      parameters:
+        - $ref: '#/components/parameters/HoldId'
+      responses:
+        '200':
+          description: Hold
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Hold'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/holds/{id}/release:
+    post:
+      operationId: releaseHold
+      summary: Release a hold and return its remaining amount to available funds
+      parameters:
+        - $ref: '#/components/parameters/HoldId'
+      responses:
+        '200':
+          description: Released hold, or the current hold if it was already resolved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Hold'
+        '404':
+          $ref: '#/components/responses/NotFound'
   /api/v1/transfers:
     post:
       operationId: createTransfer
@@ -104,6 +201,7 @@ paths:
               destinationAccountId: 86983f6a-d83a-4b55-96e1-6df077ad4fc7
               amountMinor: 1250
               currencyCode: SEK
+              holdId: 7c9e6679-7425-40de-944b-e07fc1f90ae7
       responses:
         '201':
           description: Transfer accepted, or the original receipt replayed
@@ -122,7 +220,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
         '422':
-          description: Insufficient funds or balance limit exceeded
+          description: Insufficient funds, balance limit exceeded, or unusable hold
           content:
             application/problem+json:
               schema:
@@ -130,6 +228,13 @@ paths:
 components:
   parameters:
     AccountId:
+      in: path
+      name: id
+      required: true
+      schema:
+        type: string
+        format: uuid
+    HoldId:
       in: path
       name: id
       required: true
@@ -144,7 +249,7 @@ components:
           schema:
             $ref: '#/components/schemas/Problem'
     NotFound:
-      description: Account not found
+      description: Account or hold not found
       content:
         application/problem+json:
           schema:
@@ -180,9 +285,30 @@ components:
           minimum: 1
         currencyCode:
           $ref: '#/components/schemas/CurrencyCode'
+        holdId:
+          type: string
+          format: uuid
+          description: When present, the transfer captures this hold instead of spending available funds.
+    CreateHoldRequest:
+      type: object
+      required: [accountId, amountMinor, currencyCode]
+      properties:
+        accountId:
+          type: string
+          format: uuid
+        amountMinor:
+          type: integer
+          format: int64
+          minimum: 1
+        currencyCode:
+          $ref: '#/components/schemas/CurrencyCode'
+        ttlSeconds:
+          type: integer
+          format: int64
+          minimum: 1
     Account:
       type: object
-      required: [id, name, currencyCode, kind, balanceMinor, createdAt]
+      required: [id, name, currencyCode, kind, balanceMinor, heldMinor, availableMinor, createdAt]
       properties:
         id:
           type: string
@@ -198,12 +324,19 @@ components:
           type: integer
           format: int64
           minimum: 0
+        heldMinor:
+          type: integer
+          format: int64
+          minimum: 0
+        availableMinor:
+          type: integer
+          format: int64
         createdAt:
           type: string
           format: date-time
     Balance:
       type: object
-      required: [accountId, currencyCode, balanceMinor]
+      required: [accountId, currencyCode, balanceMinor, heldMinor, availableMinor]
       properties:
         accountId:
           type: string
@@ -214,6 +347,43 @@ components:
           type: integer
           format: int64
           minimum: 0
+        heldMinor:
+          type: integer
+          format: int64
+          minimum: 0
+        availableMinor:
+          type: integer
+          format: int64
+    Hold:
+      type: object
+      required: [id, accountId, amountMinor, capturedMinor, remainingMinor, currencyCode, status, expiresAt, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        accountId:
+          type: string
+          format: uuid
+        amountMinor:
+          type: integer
+          format: int64
+        capturedMinor:
+          type: integer
+          format: int64
+        remainingMinor:
+          type: integer
+          format: int64
+        currencyCode:
+          $ref: '#/components/schemas/CurrencyCode'
+        status:
+          type: string
+          enum: [ACTIVE, EXHAUSTED, RELEASED, EXPIRED]
+        expiresAt:
+          type: string
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
     Transfer:
       type: object
       required: [transferId, journalEntryId, sourceAccountId, destinationAccountId, amountMinor, currencyCode, createdAt]
@@ -285,3 +455,7 @@ components:
         instance:
           type: string
           format: uri-reference
+        code:
+          type: string
+          description: Machine-readable refusal code such as HOLD_EXPIRED, HOLD_INSUFFICIENT, or HOLD_NOT_ACTIVE.
+          enum: [HOLD_EXPIRED, HOLD_INSUFFICIENT, HOLD_NOT_ACTIVE]
