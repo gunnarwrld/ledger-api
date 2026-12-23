@@ -39,13 +39,23 @@ begin
         target_account := new.account_id;
     end if;
 
-    -- Lock the account row before summing so two transactions adding holds to the same account
-    -- check one after the other; the second then sees the first's committed holds.
-    select a.balance_minor
-      into posted
-      from accounts a
-     where a.id = target_account
-       for no key update;
+    if tg_table_name = 'accounts' then
+        -- The update that fired this trigger already locked and wrote the account row.
+        select a.balance_minor
+          into posted
+          from accounts a
+         where a.id = target_account;
+    else
+        -- Write the account row (no value changes) before summing, so two transactions that add
+        -- holds or lower the balance of one account check one after the other. Under READ
+        -- COMMITTED the second waits and its sum then sees the first's committed holds. Under
+        -- REPEATABLE READ or SERIALIZABLE its snapshot cannot see them, but the row written by a
+        -- concurrent transaction makes it fail with a serialization error instead.
+        update accounts a
+           set balance_minor = a.balance_minor
+         where a.id = target_account
+        returning a.balance_minor into posted;
+    end if;
 
     select coalesce(sum(h.amount_minor - h.captured_minor), 0)::bigint
       into held

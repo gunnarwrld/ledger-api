@@ -58,14 +58,15 @@ data class AccountResponse(
         fun from(
             account: Account,
             heldMinor: Long = 0,
+            balanceMinor: Long = account.balanceMinor,
         ) = AccountResponse(
             id = account.id,
             name = account.name,
             currencyCode = account.currencyCode,
             kind = account.kind,
-            balanceMinor = account.balanceMinor,
+            balanceMinor = balanceMinor,
             heldMinor = heldMinor,
-            availableMinor = account.balanceMinor - heldMinor,
+            availableMinor = balanceMinor - heldMinor,
             createdAt = account.createdAt,
         )
     }

@@ -34,20 +34,6 @@ interface HoldRepository : JpaRepository<Hold, UUID> {
         @Param("accountId") accountId: UUID,
     ): Long
 
-    @Query(
-        """
-        select coalesce(sum(h.amountMinor - h.capturedMinor), 0)
-          from Hold h
-         where h.accountId = :accountId
-           and h.status = dev.ledgerforge.ledger.domain.HoldStatus.ACTIVE
-           and h.expiresAt > :now
-        """,
-    )
-    fun sumUnexpiredActiveRemaining(
-        @Param("accountId") accountId: UUID,
-        @Param("now") now: Instant,
-    ): Long
-
     fun countByAccountIdAndStatus(
         accountId: UUID,
         status: HoldStatus,

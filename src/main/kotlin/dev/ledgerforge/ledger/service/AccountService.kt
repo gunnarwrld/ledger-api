@@ -16,14 +16,13 @@ import dev.ledgerforge.ledger.domain.PostingDraft
 import dev.ledgerforge.ledger.domain.PostingSide
 import dev.ledgerforge.ledger.domain.SystemCashAccountCreationRaceException
 import dev.ledgerforge.ledger.persistence.AccountRepository
-import dev.ledgerforge.ledger.persistence.HoldRepository
 import dev.ledgerforge.ledger.persistence.JournalEntryRepository
+import dev.ledgerforge.ledger.persistence.PostedAndHeld
 import dev.ledgerforge.ledger.persistence.PostingRepository
 import org.springframework.dao.DataIntegrityViolationException
 import org.springframework.dao.TransientDataAccessException
 import org.springframework.data.domain.PageRequest
 import org.springframework.stereotype.Service
-import org.springframework.transaction.annotation.Isolation
 import org.springframework.transaction.annotation.Transactional
 import java.time.Clock
 import java.time.Instant
@@ -35,7 +34,6 @@ class AccountService(
     private val creation: AccountCreationTransaction,
     private val accounts: AccountRepository,
     private val postings: PostingRepository,
-    private val holds: HoldRepository,
     private val clock: Clock,
 ) {
     fun create(request: CreateAccountRequest): AccountResponse {
@@ -58,21 +56,24 @@ class AccountService(
         throw last ?: IllegalStateException("account creation failed")
     }
 
-    // One snapshot for the posted balance and the held sum, so a capture between the reads
-    // cannot pair the old balance with the new held amount.
-    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    @Transactional(readOnly = true)
     fun get(id: UUID): AccountResponse {
         val account = requireAccount(id)
-        return AccountResponse.from(account, heldMinor(account.id))
+        val amounts = postedAndHeld(account.id)
+        return AccountResponse.from(account, amounts.heldMinor, amounts.balanceMinor)
     }
 
-    // One snapshot for the posted balance and the held sum, so a capture between the reads
-    // cannot pair the old balance with the new held amount.
-    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    @Transactional(readOnly = true)
     fun balance(id: UUID): BalanceResponse {
         val account = requireAccount(id)
-        val held = heldMinor(account.id)
-        return BalanceResponse(account.id, account.currencyCode, account.balanceMinor, held, account.balanceMinor - held)
+        val amounts = postedAndHeld(account.id)
+        return BalanceResponse(
+            account.id,
+            account.currencyCode,
+            amounts.balanceMinor,
+            amounts.heldMinor,
+            amounts.balanceMinor - amounts.heldMinor,
+        )
     }
 
     @Transactional(readOnly = true)
@@ -87,8 +88,13 @@ class AccountService(
 
     private fun requireAccount(id: UUID): Account = accounts.findById(id).orElseThrow { AccountNotFoundException(id) }
 
-    private fun heldMinor(accountId: UUID): Long =
-        holds.sumUnexpiredActiveRemaining(accountId, clock.instant().truncatedTo(ChronoUnit.MICROS))
+    // The expiry cutoff is sampled first and both amounts then come from one statement, so
+    // one snapshot. A capture that commits before the statement shows in both amounts; a hold
+    // that expires in between still counts as held, which never overstates what is available.
+    private fun postedAndHeld(accountId: UUID): PostedAndHeld {
+        val asOf = clock.instant().truncatedTo(ChronoUnit.MICROS)
+        return accounts.findPostedAndHeld(accountId, asOf) ?: throw AccountNotFoundException(accountId)
+    }
 }
 
 @Service
