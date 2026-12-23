@@ -21,9 +21,9 @@ import dev.ledgerforge.ledger.persistence.PostedAndHeld
 import dev.ledgerforge.ledger.persistence.PostingRepository
 import org.springframework.dao.DataIntegrityViolationException
 import org.springframework.dao.TransientDataAccessException
-import org.springframework.dao.TransientDataAccessResourceException
 import org.springframework.data.domain.PageRequest
 import org.springframework.stereotype.Service
+import org.springframework.transaction.annotation.Isolation
 import org.springframework.transaction.annotation.Transactional
 import java.time.Clock
 import java.time.Instant
@@ -35,6 +35,7 @@ class AccountService(
     private val creation: AccountCreationTransaction,
     private val accounts: AccountRepository,
     private val postings: PostingRepository,
+    private val locks: AccountLocks,
     private val clock: Clock,
 ) {
     fun create(request: CreateAccountRequest): AccountResponse {
@@ -57,14 +58,16 @@ class AccountService(
         throw last ?: IllegalStateException("account creation failed")
     }
 
-    @Transactional(readOnly = true)
+    // READ COMMITTED: every statement must see the commits made before it (see postedAndHeld).
+    // Not read-only, because its last attempt takes a share lock that PostgreSQL refuses there.
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     fun get(id: UUID): AccountResponse {
         val account = requireAccount(id)
         val amounts = postedAndHeld(account.id)
         return AccountResponse.from(account, amounts.heldMinor, amounts.balanceMinor)
     }
 
-    @Transactional(readOnly = true)
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     fun balance(id: UUID): BalanceResponse {
         val account = requireAccount(id)
         val amounts = postedAndHeld(account.id)
@@ -93,15 +96,22 @@ class AccountService(
     // and a second clock read after the statement. If no counted hold expires between the
     // two reads, the cutoff gives the same amounts as the snapshot's own time would; if one
     // does, money may have moved after the cutoff (an incoming transfer does not expire the
-    // wallet's holds), so read again.
+    // wallet's holds), so read again. If holds keep expiring, the last read first waits for the
+    // wallet's writers and keeps them out: then no money moves between its cutoff and its
+    // snapshot, and the result is the one at its cutoff.
     private fun postedAndHeld(accountId: UUID): PostedAndHeld {
-        repeat(TRANSIENT_ATTEMPTS) {
-            val asOf = clock.instant().truncatedTo(ChronoUnit.MICROS)
-            val amounts = accounts.findPostedAndHeld(accountId, asOf) ?: throw AccountNotFoundException(accountId)
+        repeat(TRANSIENT_ATTEMPTS - 1) {
+            val amounts = read(accountId)
             val nextExpiry = amounts.nextExpiry
             if (nextExpiry == null || nextExpiry.isAfter(clock.instant())) return amounts
         }
-        throw TransientDataAccessResourceException("holds kept expiring while the balance was read")
+        locks.lockShared(accountId)
+        return read(accountId)
+    }
+
+    private fun read(accountId: UUID): PostedAndHeld {
+        val asOf = clock.instant().truncatedTo(ChronoUnit.MICROS)
+        return accounts.findPostedAndHeld(accountId, asOf) ?: throw AccountNotFoundException(accountId)
     }
 }
 

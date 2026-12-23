@@ -13,7 +13,8 @@ interface AccountRepository : JpaRepository<Account, UUID> {
     /**
      * Posted balance and unexpired held amount from one statement, so both come from the
      * same snapshot. Holds count as held while they expire after [asOf]; the earliest of
-     * those expiries is returned too.
+     * those expiries is returned too. An `EXPIRED` hold that expires after [asOf] was marked
+     * by a sweep that ran after the cutoff, so it still counts at [asOf].
      */
     @Query(
         """
@@ -22,12 +23,14 @@ interface AccountRepository : JpaRepository<Account, UUID> {
                    coalesce((select sum(h.amountMinor - h.capturedMinor)
                                from Hold h
                               where h.accountId = a.id
-                                and h.status = dev.ledgerforge.ledger.domain.HoldStatus.ACTIVE
+                                and h.status in (dev.ledgerforge.ledger.domain.HoldStatus.ACTIVE,
+                                                 dev.ledgerforge.ledger.domain.HoldStatus.EXPIRED)
                                 and h.expiresAt > :asOf), 0L),
                    (select min(n.expiresAt)
                       from Hold n
                      where n.accountId = a.id
-                       and n.status = dev.ledgerforge.ledger.domain.HoldStatus.ACTIVE
+                       and n.status in (dev.ledgerforge.ledger.domain.HoldStatus.ACTIVE,
+                                        dev.ledgerforge.ledger.domain.HoldStatus.EXPIRED)
                        and n.expiresAt > :asOf))
           from Account a
          where a.id = :accountId

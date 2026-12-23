@@ -30,6 +30,7 @@ import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import java.sql.Connection
 import java.sql.SQLException
+import java.sql.Timestamp
 import java.time.Duration
 import java.time.Instant
 import java.util.UUID
@@ -37,13 +38,14 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.sql.DataSource
 
 /**
  * Races in the hold flow that need a transaction held open at a chosen point:
  * a capture waiting on the wallet lock, overlapping raw hold inserts or a hold and a
- * balance decrease under each isolation level, and a capture or an incoming transfer
- * committed while an account balance is being read.
+ * balance decrease under each isolation level, a capture or an incoming transfer
+ * committed while an account balance is being read, and holds that keep expiring during it.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -58,10 +60,10 @@ import javax.sql.DataSource
 )
 // A separate thread lets a test that is stuck in a JDBC call fail on time instead of hanging the build.
 @Timeout(value = 60, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
-class HoldRaceIntegrationTest
+open class HoldRaceIntegrationTest
     @Autowired
     constructor(
-        private val jdbc: JdbcTemplate,
+        protected val jdbc: JdbcTemplate,
         private val mvc: MockMvc,
         private val clock: MutableClock,
         private val dataSource: DataSource,
@@ -72,9 +74,17 @@ class HoldRaceIntegrationTest
             HeldSumStatementInspector.beforeHeldSum.set(null)
             clock.beforeNextInstant.set(null)
             clock.set(Instant.parse("2026-06-01T00:00:00Z"))
-            jdbc.execute(
-                "TRUNCATE TABLE holds, idempotency_records, postings, journal_entries, accounts RESTART IDENTITY CASCADE",
-            )
+            // The class timeout does not cover setup: a transaction left open elsewhere fails it here.
+            dataSource.connection.use { connection ->
+                connection.autoCommit = false
+                connection.createStatement().use { statement ->
+                    statement.execute("set local lock_timeout = '10s'")
+                    statement.execute(
+                        "TRUNCATE TABLE holds, idempotency_records, postings, journal_entries, accounts RESTART IDENTITY CASCADE",
+                    )
+                }
+                connection.commit()
+            }
         }
 
         @AfterEach
@@ -104,13 +114,9 @@ class HoldRaceIntegrationTest
                 assertEquals(200, response.status, response.contentAsString)
                 assertNull(HeldSumStatementInspector.beforeHeldSum.get(), "the capture did not run between the reads")
 
-                val body = response.contentAsString
-                val posted = JsonPath.read<Number>(body, "$.balanceMinor").toLong()
-                val held = JsonPath.read<Number>(body, "$.heldMinor").toLong()
-                val available = JsonPath.read<Number>(body, "$.availableMinor").toLong()
-                // Before the capture: 100 posted, 100 held. After: 0 and 0. Never 100 posted with 0 held.
-                assertEquals(posted, held, body)
-                assertEquals(0L, available, body)
+                // Before the capture: 100 posted, 100 held. The capture committed before the statement,
+                // so the statement must report 0 and 0, never 100 posted with 0 held.
+                assertAmounts(response.contentAsString, posted = 0, held = 0)
             } finally {
                 executor.shutdownNow()
             }
@@ -140,13 +146,9 @@ class HoldRaceIntegrationTest
                 assertEquals(200, response.status, response.contentAsString)
                 assertNull(clock.beforeNextInstant.get(), "the read did not sample the clock")
 
-                val body = response.contentAsString
-                val posted = JsonPath.read<Number>(body, "$.balanceMinor").toLong()
-                val held = JsonPath.read<Number>(body, "$.heldMinor").toLong()
-                val available = JsonPath.read<Number>(body, "$.availableMinor").toLong()
-                // 100 posted and 100 held before the capture, 0 and 0 after: never 100 available.
-                assertEquals(posted, held, body)
-                assertEquals(0L, available, body)
+                // 100 posted and 100 held before the capture, 0 and 0 after it, which committed
+                // before the clock read: never 100 available.
+                assertAmounts(response.contentAsString, posted = 0, held = 0)
             } finally {
                 executor.shutdownNow()
             }
@@ -175,12 +177,59 @@ class HoldRaceIntegrationTest
                 assertEquals(200, response.status, response.contentAsString)
                 assertNull(HeldSumStatementInspector.beforeHeldSum.get(), "the transfer did not run before the statement")
 
-                val body = response.contentAsString
                 // Available went 0 (100 posted, 100 held), 100 (expired), 150 (transfer in); never 50.
                 // Both happened before the statement, so it must report the last.
-                assertEquals(150L, JsonPath.read<Number>(body, "$.balanceMinor").toLong(), body)
-                assertEquals(0L, JsonPath.read<Number>(body, "$.heldMinor").toLong(), body)
-                assertEquals(150L, JsonPath.read<Number>(body, "$.availableMinor").toLong(), body)
+                assertAmounts(response.contentAsString, posted = 150, held = 0)
+            } finally {
+                executor.shutdownNow()
+            }
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = ["/balance", ""])
+        fun `a read whose holds keep expiring ends with one that keeps wallet writers out`(suffix: String) {
+            val wallet = createAccount("Wallet", 1_000)
+            val payer = createAccount("Payer", 50)
+            val start = clock.instant()
+            // Five holds, of 10 to 50, that expire 5, 15, 25, 35 and 45 ms after start.
+            for (i in 0 until 5) {
+                clock.set(start.minusSeconds(60).plusMillis(5L + 10 * i))
+                createHold(wallet, 10L * (i + 1), ttlSeconds = 60, key = "expiring-$i")
+            }
+            clock.set(start)
+            val executor = Executors.newFixedThreadPool(2)
+            try {
+                val statements = AtomicInteger()
+                var incoming: Future<Int>? = null
+                lateinit var eachStatement: () -> Unit
+                eachStatement = {
+                    if (statements.incrementAndGet() < 5) {
+                        // Each read takes 10 ms, so the earliest hold it counted has expired when it ends.
+                        clock.advance(Duration.ofMillis(10))
+                        HeldSumStatementInspector.beforeHeldSum.set(eachStatement)
+                    } else {
+                        // The last read, inside its transaction. A sweep after its cutoff expires every hold
+                        // without the wallet lock; the read must still report its cutoff.
+                        clock.advance(Duration.ofMillis(10))
+                        check(executor.submit<Int> { holdTransaction.expireDueBatch() }.get(30, TimeUnit.SECONDS) == 5)
+                        // An incoming transfer must wait for it.
+                        val readerPid = jdbc.queryForObject("select pg_backend_pid()", Int::class.java)!!
+                        val submitted = databaseNow()
+                        val transfer = executor.submit<Int> { postTransfer("incoming-during-last-read", payer, wallet, 50).status }
+                        incoming = transfer
+                        // Polled from another thread: this one's connection belongs to the read.
+                        executor.submit { awaitBlockedBy(readerPid, transfer, submittedAfter = submitted) }.get(30, TimeUnit.SECONDS)
+                    }
+                }
+                HeldSumStatementInspector.beforeHeldSum.set(eachStatement)
+
+                val response = mvc.perform(get("/api/v1/accounts/$wallet$suffix")).andReturn().response
+                assertEquals(200, response.status, response.contentAsString)
+                assertEquals(5, statements.get(), "four reads that each saw a hold expire, then the last one")
+                // The last read's cutoff is start + 40 ms: only the 50 hold counts there, and the transfer waited.
+                assertAmounts(response.contentAsString, posted = 1_000, held = 50)
+                assertEquals(201, incoming!!.get(30, TimeUnit.SECONDS))
+                assertEquals(1_050L, postedBalance(wallet))
             } finally {
                 executor.shutdownNow()
             }
@@ -200,12 +249,13 @@ class HoldRaceIntegrationTest
                         statement.setObject(1, source)
                         statement.executeQuery().close()
                     }
+                    val submitted = databaseNow()
                     val capture =
                         executor.submit<Pair<Int, String>> {
                             val response = postCapture("blocked-capture", source, destination, 400, holdId)
                             response.status to response.contentAsString
                         }
-                    awaitBlockedBy(blockerPid, capture)
+                    awaitBlockedBy(blockerPid, capture, submittedAfter = submitted)
                     clock.advance(Duration.ofSeconds(61))
                     blocker.commit()
 
@@ -256,30 +306,29 @@ class HoldRaceIntegrationTest
             val wallet = createAccount("Everyday", 100)
             val executor = Executors.newSingleThreadExecutor()
             try {
-                dataSource.connection.use { first ->
-                    dataSource.connection.use { second ->
-                        // Before any work starts: a worker connection is not touched again until its work settles.
-                        val firstPid = backendPid(first)
-                        val secondPid = backendPid(second)
-                        begin(first, isolation)
-                        begin(second, isolation)
-                        // Both snapshots are taken here, before either transaction commits.
-                        insertRawHold(first, wallet, 60, "raw-overlap-1")
-                        insertRawHold(second, wallet, 60, "raw-overlap-2")
-                        // Run the deferred check now, inside the still-open first transaction.
-                        first.createStatement().use { it.execute(CHECK_HOLDS_NOW) }
+                onTwoConnections { first, second, settleBeforeClose ->
+                    // Before any work starts: a worker connection is not touched again until its work settles.
+                    val firstPid = backendPid(first)
+                    val secondPid = backendPid(second)
+                    begin(first, isolation)
+                    begin(second, isolation)
+                    // Both snapshots are taken here, before either transaction commits.
+                    insertRawHold(first, wallet, 60, "raw-overlap-1")
+                    insertRawHold(second, wallet, 60, "raw-overlap-2")
+                    // Run the deferred check now, inside the still-open first transaction.
+                    first.createStatement().use { it.execute(CHECK_HOLDS_NOW) }
 
-                        val secondCheck =
-                            executor.submit<Unit> {
-                                second.createStatement().use { it.execute(CHECK_HOLDS_NOW) }
-                                second.commit()
-                            }
-                        awaitBlockedBy(firstPid, secondCheck, target = secondPid)
-                        first.commit()
+                    val secondCheck =
+                        executor.submit<Unit> {
+                            second.createStatement().use { it.execute(CHECK_HOLDS_NOW) }
+                            second.commit()
+                        }
+                    settleBeforeClose(secondCheck)
+                    awaitBlockedBy(firstPid, secondCheck, target = secondPid)
+                    first.commit()
 
-                        assertInvariantFailure(secondCheck, expectedSqlState)
-                        second.rollback()
-                    }
+                    assertInvariantFailure(secondCheck, expectedSqlState)
+                    second.rollback()
                 }
             } finally {
                 executor.shutdownNow()
@@ -302,28 +351,27 @@ class HoldRaceIntegrationTest
             val destination = createAccount("Destination", 0)
             val executor = Executors.newSingleThreadExecutor()
             try {
-                dataSource.connection.use { holder ->
-                    dataSource.connection.use { spender ->
-                        val holderPid = backendPid(holder)
-                        val spenderPid = backendPid(spender)
-                        begin(holder, isolation)
-                        begin(spender, isolation)
-                        insertRawHold(holder, wallet, 60, "raw-hold-vs-spend")
-                        // Take the spender's snapshot before the hold commits.
-                        spender.createStatement().use { it.executeQuery("select count(*) from holds").close() }
-                        holder.createStatement().use { it.execute(CHECK_HOLDS_NOW) }
+                onTwoConnections { holder, spender, settleBeforeClose ->
+                    val holderPid = backendPid(holder)
+                    val spenderPid = backendPid(spender)
+                    begin(holder, isolation)
+                    begin(spender, isolation)
+                    insertRawHold(holder, wallet, 60, "raw-hold-vs-spend")
+                    // Take the spender's snapshot before the hold commits.
+                    spender.createStatement().use { it.executeQuery("select count(*) from holds").close() }
+                    holder.createStatement().use { it.execute(CHECK_HOLDS_NOW) }
 
-                        val spend =
-                            executor.submit<Unit> {
-                                rawTransfer(spender, wallet, destination, 60)
-                                spender.commit()
-                            }
-                        awaitBlockedBy(holderPid, spend, target = spenderPid)
-                        holder.commit()
+                    val spend =
+                        executor.submit<Unit> {
+                            rawTransfer(spender, wallet, destination, 60)
+                            spender.commit()
+                        }
+                    settleBeforeClose(spend)
+                    awaitBlockedBy(holderPid, spend, target = spenderPid)
+                    holder.commit()
 
-                        assertInvariantFailure(spend, expectedSqlState)
-                        spender.rollback()
-                    }
+                    assertInvariantFailure(spend, expectedSqlState)
+                    spender.rollback()
                 }
             } finally {
                 executor.shutdownNow()
@@ -465,6 +513,37 @@ class HoldRaceIntegrationTest
             }
         }
 
+        /**
+         * Runs [race] on a blocker and a worker connection. On every path, including a failed wait,
+         * it ends the blocker's transaction first and then lets the work given to `settleBeforeClose`
+         * finish, so the worker connection is never closed while its work still waits on the blocker.
+         */
+        private fun onTwoConnections(race: (Connection, Connection, (Future<*>) -> Unit) -> Unit) {
+            dataSource.connection.use { blocker ->
+                dataSource.connection.use { worker ->
+                    var work: Future<*>? = null
+                    try {
+                        race(blocker, worker) { work = it }
+                    } finally {
+                        runCatching { blocker.rollback() }
+                        runCatching { work?.get(30, TimeUnit.SECONDS) }
+                    }
+                }
+            }
+        }
+
+        private fun assertAmounts(
+            body: String,
+            posted: Long,
+            held: Long,
+        ) {
+            assertEquals(posted, JsonPath.read<Number>(body, "$.balanceMinor").toLong(), body)
+            assertEquals(held, JsonPath.read<Number>(body, "$.heldMinor").toLong(), body)
+            assertEquals(posted - held, JsonPath.read<Number>(body, "$.availableMinor").toLong(), body)
+        }
+
+        private fun databaseNow(): Timestamp = jdbc.queryForObject("select clock_timestamp()", Timestamp::class.java)!!
+
         private fun backendPid(connection: Connection): Int =
             connection.createStatement().use { statement ->
                 statement.executeQuery("select pg_backend_pid()").use { result ->
@@ -476,14 +555,17 @@ class HoldRaceIntegrationTest
         /**
          * Waits until the [target] backend waits on a lock held by [blocker]. Without a target
          * (an HTTP request, whose pooled backend is unknown) it waits for exactly one backend
-         * that is running the wallet row lock and waits on [blocker]. Fails if [work] finishes
-         * first, since it then never waited on the blocker. Runs on its own pooled connection.
+         * that started the wallet row lock after [submittedAfter], the request's submission,
+         * and waits on [blocker]. Fails if [work] finishes first, since it then never waited on
+         * the blocker. Runs on its own pooled connection.
          */
         private fun awaitBlockedBy(
             blocker: Int,
             work: Future<*>,
             target: Int? = null,
+            submittedAfter: Timestamp? = null,
         ) {
+            check((target == null) != (submittedAfter == null)) { "give a target backend or the submission time" }
             val deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos()
             while (System.nanoTime() < deadline) {
                 check(!work.isDone) { "the work finished without waiting on backend $blocker: ${runCatching { work.get() }}" }
@@ -494,11 +576,12 @@ class HoldRaceIntegrationTest
                                 """
                                 select count(*) from pg_stat_activity
                                  where datname = current_database() and pid <> ? and ? = any(pg_blocking_pids(pid))
-                                   and query ~* '\mfrom accounts\M.*\mfor (no key )?update\M'
+                                   and query ~* '\mfrom accounts\M.*\mfor (no key )?update\M' and query_start >= ?
                                 """.trimIndent(),
                                 Long::class.java,
                                 blocker,
                                 blocker,
+                                submittedAfter,
                             )!!
                         check(waiting <= 1) { "$waiting wallet lock statements wait on backend $blocker" }
                         waiting
@@ -536,13 +619,14 @@ class HoldRaceIntegrationTest
             accountId: UUID,
             amount: Long,
             ttlSeconds: Long = 900,
+            key: String = "snapshot-hold-$accountId",
         ): UUID {
             val response =
                 mvc
                     .perform(
                         post("/api/v1/holds")
                             .contentType(MediaType.APPLICATION_JSON)
-                            .header("Idempotency-Key", "snapshot-hold-$accountId")
+                            .header("Idempotency-Key", key)
                             .content("""{"accountId":"$accountId","amountMinor":$amount,"currencyCode":"SEK","ttlSeconds":$ttlSeconds}"""),
                     ).andReturn()
                     .response
@@ -561,5 +645,26 @@ class HoldRaceIntegrationTest
                 registry.add("spring.datasource.username", postgres::getUsername)
                 registry.add("spring.datasource.password", postgres::getPassword)
             }
+        }
+    }
+
+/**
+ * The same races with REPEATABLE READ as the datasource default. The balance reads pin READ
+ * COMMITTED; inheriting this default would let the account lookup fix the snapshot before the
+ * expiry cutoff is sampled.
+ */
+@TestPropertySource(properties = ["spring.datasource.hikari.transaction-isolation=TRANSACTION_REPEATABLE_READ"])
+class HoldRaceRepeatableReadDefaultIntegrationTest
+    @Autowired
+    constructor(
+        jdbc: JdbcTemplate,
+        mvc: MockMvc,
+        clock: MutableClock,
+        dataSource: DataSource,
+        holdTransaction: HoldTransaction,
+    ) : HoldRaceIntegrationTest(jdbc, mvc, clock, dataSource, holdTransaction) {
+        @Test
+        fun `the datasource default really is repeatable read`() {
+            assertEquals("repeatable read", jdbc.queryForObject("show transaction_isolation", String::class.java))
         }
     }
