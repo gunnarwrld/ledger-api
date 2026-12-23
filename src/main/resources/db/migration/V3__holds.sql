@@ -26,13 +26,26 @@ begin
     if tg_table_name = 'accounts' then
         target_account := new.id;
     else
+        -- A hold update that does not raise the account's active held amount (expiry, release,
+        -- capture) cannot break the invariant. Skipping it keeps the sweeper, which holds hold
+        -- rows across accounts, from taking account locks at commit.
+        if tg_op = 'UPDATE'
+           and old.account_id = new.account_id
+           and (new.status <> 'ACTIVE'
+                or (old.status = 'ACTIVE'
+                    and new.amount_minor - new.captured_minor <= old.amount_minor - old.captured_minor)) then
+            return null;
+        end if;
         target_account := new.account_id;
     end if;
 
+    -- Lock the account row before summing so two transactions adding holds to the same account
+    -- check one after the other; the second then sees the first's committed holds.
     select a.balance_minor
       into posted
       from accounts a
-     where a.id = target_account;
+     where a.id = target_account
+       for no key update;
 
     select coalesce(sum(h.amount_minor - h.captured_minor), 0)::bigint
       into held

@@ -23,6 +23,7 @@ import org.springframework.dao.DataIntegrityViolationException
 import org.springframework.dao.TransientDataAccessException
 import org.springframework.data.domain.PageRequest
 import org.springframework.stereotype.Service
+import org.springframework.transaction.annotation.Isolation
 import org.springframework.transaction.annotation.Transactional
 import java.time.Clock
 import java.time.Instant
@@ -57,13 +58,17 @@ class AccountService(
         throw last ?: IllegalStateException("account creation failed")
     }
 
-    @Transactional(readOnly = true)
+    // One snapshot for the posted balance and the held sum, so a capture between the reads
+    // cannot pair the old balance with the new held amount.
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     fun get(id: UUID): AccountResponse {
         val account = requireAccount(id)
         return AccountResponse.from(account, heldMinor(account.id))
     }
 
-    @Transactional(readOnly = true)
+    // One snapshot for the posted balance and the held sum, so a capture between the reads
+    // cannot pair the old balance with the new held amount.
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     fun balance(id: UUID): BalanceResponse {
         val account = requireAccount(id)
         val held = heldMinor(account.id)
