@@ -21,6 +21,7 @@ import dev.ledgerforge.ledger.persistence.PostedAndHeld
 import dev.ledgerforge.ledger.persistence.PostingRepository
 import org.springframework.dao.DataIntegrityViolationException
 import org.springframework.dao.TransientDataAccessException
+import org.springframework.dao.TransientDataAccessResourceException
 import org.springframework.data.domain.PageRequest
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
@@ -88,12 +89,19 @@ class AccountService(
 
     private fun requireAccount(id: UUID): Account = accounts.findById(id).orElseThrow { AccountNotFoundException(id) }
 
-    // The expiry cutoff is sampled first and both amounts then come from one statement, so
-    // one snapshot. A capture that commits before the statement shows in both amounts; a hold
-    // that expires in between still counts as held, which never overstates what is available.
+    // Both amounts come from one statement, so one snapshot, taken between the cutoff sample
+    // and a second clock read after the statement. If no counted hold expires between the
+    // two reads, the cutoff gives the same amounts as the snapshot's own time would; if one
+    // does, money may have moved after the cutoff (an incoming transfer does not expire the
+    // wallet's holds), so read again.
     private fun postedAndHeld(accountId: UUID): PostedAndHeld {
-        val asOf = clock.instant().truncatedTo(ChronoUnit.MICROS)
-        return accounts.findPostedAndHeld(accountId, asOf) ?: throw AccountNotFoundException(accountId)
+        repeat(TRANSIENT_ATTEMPTS) {
+            val asOf = clock.instant().truncatedTo(ChronoUnit.MICROS)
+            val amounts = accounts.findPostedAndHeld(accountId, asOf) ?: throw AccountNotFoundException(accountId)
+            val nextExpiry = amounts.nextExpiry
+            if (nextExpiry == null || nextExpiry.isAfter(clock.instant())) return amounts
+        }
+        throw TransientDataAccessResourceException("holds kept expiring while the balance was read")
     }
 }
 

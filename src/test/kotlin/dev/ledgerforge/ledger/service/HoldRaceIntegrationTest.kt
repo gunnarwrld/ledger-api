@@ -12,6 +12,7 @@ import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.CsvSource
 import org.junit.jupiter.params.provider.ValueSource
@@ -41,8 +42,8 @@ import javax.sql.DataSource
 /**
  * Races in the hold flow that need a transaction held open at a chosen point:
  * a capture waiting on the wallet lock, overlapping raw hold inserts or a hold and a
- * balance decrease under each isolation level, and a capture committed while an
- * account balance is being read.
+ * balance decrease under each isolation level, and a capture or an incoming transfer
+ * committed while an account balance is being read.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -55,6 +56,8 @@ import javax.sql.DataSource
         "ledger.holds.sweep-interval=PT24H",
     ],
 )
+// A separate thread lets a test that is stuck in a JDBC call fail on time instead of hanging the build.
+@Timeout(value = 60, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class HoldRaceIntegrationTest
     @Autowired
     constructor(
@@ -149,6 +152,40 @@ class HoldRaceIntegrationTest
             }
         }
 
+        @ParameterizedTest
+        @ValueSource(strings = ["/balance", ""])
+        fun `an incoming transfer after the cutoff and the hold's expiry is not read against the old cutoff`(suffix: String) {
+            val wallet = createAccount("Wallet", 100)
+            val payer = createAccount("Payer", 50)
+            createHold(wallet, 100, ttlSeconds = 60)
+            val executor = Executors.newSingleThreadExecutor()
+            try {
+                // The read has sampled its cutoff before expiry. Before its statement runs, the hold
+                // expires without a sweep and 50 arrives from a wallet that only expires its own holds.
+                HeldSumStatementInspector.beforeHeldSum.set {
+                    clock.advance(Duration.ofSeconds(61))
+                    val status =
+                        executor
+                            .submit<Int> { postTransfer("incoming-after-cutoff", payer, wallet, 50).status }
+                            .get(30, TimeUnit.SECONDS)
+                    check(status == 201) { "incoming transfer failed with $status" }
+                }
+
+                val response = mvc.perform(get("/api/v1/accounts/$wallet$suffix")).andReturn().response
+                assertEquals(200, response.status, response.contentAsString)
+                assertNull(HeldSumStatementInspector.beforeHeldSum.get(), "the transfer did not run before the statement")
+
+                val body = response.contentAsString
+                // Available went 0 (100 posted, 100 held), 100 (expired), 150 (transfer in); never 50.
+                // Both happened before the statement, so it must report the last.
+                assertEquals(150L, JsonPath.read<Number>(body, "$.balanceMinor").toLong(), body)
+                assertEquals(0L, JsonPath.read<Number>(body, "$.heldMinor").toLong(), body)
+                assertEquals(150L, JsonPath.read<Number>(body, "$.availableMinor").toLong(), body)
+            } finally {
+                executor.shutdownNow()
+            }
+        }
+
         @Test
         fun `a capture that waits on the wallet lock past expiry is refused`() {
             val source = createAccount("Source", 1_000)
@@ -157,6 +194,7 @@ class HoldRaceIntegrationTest
             val executor = Executors.newSingleThreadExecutor()
             try {
                 dataSource.connection.use { blocker ->
+                    val blockerPid = backendPid(blocker)
                     blocker.autoCommit = false
                     blocker.prepareStatement("select id from accounts where id = ? for update").use { statement ->
                         statement.setObject(1, source)
@@ -167,7 +205,7 @@ class HoldRaceIntegrationTest
                             val response = postCapture("blocked-capture", source, destination, 400, holdId)
                             response.status to response.contentAsString
                         }
-                    awaitBlockedBy(backendPid(blocker), capture)
+                    awaitBlockedBy(blockerPid, capture)
                     clock.advance(Duration.ofSeconds(61))
                     blocker.commit()
 
@@ -220,6 +258,9 @@ class HoldRaceIntegrationTest
             try {
                 dataSource.connection.use { first ->
                     dataSource.connection.use { second ->
+                        // Before any work starts: a worker connection is not touched again until its work settles.
+                        val firstPid = backendPid(first)
+                        val secondPid = backendPid(second)
                         begin(first, isolation)
                         begin(second, isolation)
                         // Both snapshots are taken here, before either transaction commits.
@@ -233,7 +274,7 @@ class HoldRaceIntegrationTest
                                 second.createStatement().use { it.execute(CHECK_HOLDS_NOW) }
                                 second.commit()
                             }
-                        awaitBlockedBy(backendPid(first), secondCheck, target = backendPid(second))
+                        awaitBlockedBy(firstPid, secondCheck, target = secondPid)
                         first.commit()
 
                         assertInvariantFailure(secondCheck, expectedSqlState)
@@ -263,6 +304,8 @@ class HoldRaceIntegrationTest
             try {
                 dataSource.connection.use { holder ->
                     dataSource.connection.use { spender ->
+                        val holderPid = backendPid(holder)
+                        val spenderPid = backendPid(spender)
                         begin(holder, isolation)
                         begin(spender, isolation)
                         insertRawHold(holder, wallet, 60, "raw-hold-vs-spend")
@@ -275,7 +318,7 @@ class HoldRaceIntegrationTest
                                 rawTransfer(spender, wallet, destination, 60)
                                 spender.commit()
                             }
-                        awaitBlockedBy(backendPid(holder), spend, target = backendPid(spender))
+                        awaitBlockedBy(holderPid, spend, target = spenderPid)
                         holder.commit()
 
                         assertInvariantFailure(spend, expectedSqlState)
@@ -295,6 +338,14 @@ class HoldRaceIntegrationTest
             destination: UUID,
             amount: Long,
             holdId: UUID,
+        ) = postTransfer(key, source, destination, amount, holdId)
+
+        private fun postTransfer(
+            key: String,
+            source: UUID,
+            destination: UUID,
+            amount: Long,
+            holdId: UUID? = null,
         ) = mvc
             .perform(
                 post("/api/v1/transfers")
@@ -307,7 +358,7 @@ class HoldRaceIntegrationTest
                           "destinationAccountId":"$destination",
                           "amountMinor":$amount,
                           "currencyCode":"SEK",
-                          "holdId":"$holdId"
+                          "holdId":${holdId?.let { "\"$it\"" } ?: "null"}
                         }
                         """.trimIndent(),
                     ),
@@ -360,6 +411,9 @@ class HoldRaceIntegrationTest
                     "SERIALIZABLE" -> Connection.TRANSACTION_SERIALIZABLE
                     else -> error("unknown isolation $isolation")
                 }
+            // A lock wait that outlives the test's own waits fails (55P03) instead of hanging the run.
+            // SET LOCAL takes no snapshot and ends with the transaction, so the pooled session is unchanged.
+            connection.createStatement().use { it.execute("set local lock_timeout = '20s'") }
         }
 
         /** Moves [amount] from [source] to [destination] with balanced postings, as a transfer does. */
@@ -420,8 +474,10 @@ class HoldRaceIntegrationTest
             }
 
         /**
-         * Waits until a backend (the [target] backend when given) waits on a lock held by
-         * [blocker]. Fails if [work] finishes first, since it then never waited on the blocker.
+         * Waits until the [target] backend waits on a lock held by [blocker]. Without a target
+         * (an HTTP request, whose pooled backend is unknown) it waits for exactly one backend
+         * that is running the wallet row lock and waits on [blocker]. Fails if [work] finishes
+         * first, since it then never waited on the blocker. Runs on its own pooled connection.
          */
         private fun awaitBlockedBy(
             blocker: Int,
@@ -433,15 +489,19 @@ class HoldRaceIntegrationTest
                 check(!work.isDone) { "the work finished without waiting on backend $blocker: ${runCatching { work.get() }}" }
                 val blocked =
                     if (target == null) {
-                        jdbc.queryForObject(
-                            """
-                            select count(*) from pg_stat_activity
-                             where datname = current_database() and pid <> ? and ? = any(pg_blocking_pids(pid))
-                            """.trimIndent(),
-                            Long::class.java,
-                            blocker,
-                            blocker,
-                        )!!
+                        val waiting =
+                            jdbc.queryForObject(
+                                """
+                                select count(*) from pg_stat_activity
+                                 where datname = current_database() and pid <> ? and ? = any(pg_blocking_pids(pid))
+                                   and query ~* '\mfrom accounts\M.*\mfor (no key )?update\M'
+                                """.trimIndent(),
+                                Long::class.java,
+                                blocker,
+                                blocker,
+                            )!!
+                        check(waiting <= 1) { "$waiting wallet lock statements wait on backend $blocker" }
+                        waiting
                     } else {
                         jdbc.queryForObject(
                             "select count(*) from pg_stat_activity where pid = ? and ? = any(pg_blocking_pids(pid))",
