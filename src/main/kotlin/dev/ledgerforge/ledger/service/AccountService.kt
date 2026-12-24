@@ -98,20 +98,24 @@ class AccountService(
     // does, money may have moved after the cutoff (an incoming transfer does not expire the
     // wallet's holds), so read again. If holds keep expiring, the last read first waits for the
     // wallet's writers and keeps them out: then no money moves between its cutoff and its
-    // snapshot, and the result is the one at its cutoff.
+    // snapshot, and the result is the one at its cutoff. Only that read counts holds a sweep
+    // expired after the cutoff (see findPostedAndHeldLocked).
     private fun postedAndHeld(accountId: UUID): PostedAndHeld {
         repeat(TRANSIENT_ATTEMPTS - 1) {
-            val amounts = read(accountId)
+            val amounts = read(accountId, accounts::findPostedAndHeld)
             val nextExpiry = amounts.nextExpiry
             if (nextExpiry == null || nextExpiry.isAfter(clock.instant())) return amounts
         }
         locks.lockShared(accountId)
-        return read(accountId)
+        return read(accountId, accounts::findPostedAndHeldLocked)
     }
 
-    private fun read(accountId: UUID): PostedAndHeld {
+    private fun read(
+        accountId: UUID,
+        query: (UUID, Instant) -> PostedAndHeld?,
+    ): PostedAndHeld {
         val asOf = clock.instant().truncatedTo(ChronoUnit.MICROS)
-        return accounts.findPostedAndHeld(accountId, asOf) ?: throw AccountNotFoundException(accountId)
+        return query(accountId, asOf) ?: throw AccountNotFoundException(accountId)
     }
 }
 
