@@ -3,6 +3,8 @@ package dev.ledgerforge.ledger.api
 import dev.ledgerforge.ledger.domain.Account
 import dev.ledgerforge.ledger.domain.AccountKind
 import dev.ledgerforge.ledger.domain.EntryType
+import dev.ledgerforge.ledger.domain.Hold
+import dev.ledgerforge.ledger.domain.HoldStatus
 import dev.ledgerforge.ledger.domain.Posting
 import dev.ledgerforge.ledger.domain.PostingSide
 import jakarta.validation.constraints.NotBlank
@@ -29,6 +31,17 @@ class TransferRequest(
     val amountMinor: Long,
     @field:Pattern(regexp = "^[A-Z]{3}$")
     val currencyCode: String,
+    val holdId: UUID? = null,
+)
+
+class CreateHoldRequest(
+    val accountId: UUID,
+    @field:Positive
+    val amountMinor: Long,
+    @field:Pattern(regexp = "^[A-Z]{3}$")
+    val currencyCode: String,
+    @field:Positive
+    val ttlSeconds: Long? = null,
 )
 
 data class AccountResponse(
@@ -37,18 +50,25 @@ data class AccountResponse(
     val currencyCode: String,
     val kind: AccountKind,
     val balanceMinor: Long,
+    val heldMinor: Long,
+    val availableMinor: Long,
     val createdAt: Instant,
 ) {
     companion object {
-        fun from(account: Account) =
-            AccountResponse(
-                id = account.id,
-                name = account.name,
-                currencyCode = account.currencyCode,
-                kind = account.kind,
-                balanceMinor = account.balanceMinor,
-                createdAt = account.createdAt,
-            )
+        fun from(
+            account: Account,
+            heldMinor: Long = 0,
+            balanceMinor: Long = account.balanceMinor,
+        ) = AccountResponse(
+            id = account.id,
+            name = account.name,
+            currencyCode = account.currencyCode,
+            kind = account.kind,
+            balanceMinor = balanceMinor,
+            heldMinor = heldMinor,
+            availableMinor = balanceMinor - heldMinor,
+            createdAt = account.createdAt,
+        )
     }
 }
 
@@ -56,7 +76,42 @@ data class BalanceResponse(
     val accountId: UUID,
     val currencyCode: String,
     val balanceMinor: Long,
+    val heldMinor: Long,
+    val availableMinor: Long,
 )
+
+data class HoldResponse(
+    val id: UUID,
+    val accountId: UUID,
+    val amountMinor: Long,
+    val capturedMinor: Long,
+    val remainingMinor: Long,
+    val currencyCode: String,
+    val status: String,
+    val expiresAt: Instant,
+    val createdAt: Instant,
+) {
+    companion object {
+        fun from(
+            hold: Hold,
+            now: Instant,
+        ): HoldResponse {
+            val expired = hold.status == HoldStatus.ACTIVE && !hold.expiresAt.isAfter(now)
+            val status = if (expired) "EXPIRED" else hold.status.name
+            return HoldResponse(
+                id = hold.id,
+                accountId = hold.accountId,
+                amountMinor = hold.amountMinor,
+                capturedMinor = hold.capturedMinor,
+                remainingMinor = hold.remainingMinor(),
+                currencyCode = hold.currencyCode,
+                status = status,
+                expiresAt = hold.expiresAt,
+                createdAt = hold.createdAt,
+            )
+        }
+    }
+}
 
 data class TransferResponse(
     val transferId: UUID,
