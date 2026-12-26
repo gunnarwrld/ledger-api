@@ -1,0 +1,44 @@
+# Design decisions
+
+This page explains why Ledger Forge stores, checks and locks money the way it does. The [README](../README.md) has the short version.
+
+## Double entry
+
+Every movement is a journal entry with at least two postings. Before insert, `JournalEntryRules` checks that the entry uses one currency, has only positive minor-unit amounts, and has equal debit and credit totals. Two deferred PostgreSQL constraint triggers (`journal_entry_must_balance`, `posting_must_balance_entry`) check the finished entry again at commit. They also check that each posting's currency matches its account's currency, so a partial or mixed insert cannot land.
+
+An opening balance debits the per-currency cash control account (`CASH_ASSET`, system key `CASH:<currency>`) and credits the customer wallet. A transfer debits the source wallet and credits the destination wallet. Transfers are allowed only between two customer wallets of the transfer's currency.
+
+No floating-point amount enters the API or the ledger. `1250` `SEK` means 12.50 SEK. Balances are `bigint` and must stay non-negative. Additions and subtractions use exact arithmetic, so an overflow becomes `422` instead of wrapping.
+
+## Balance projection
+
+`accounts.balance_minor` is a read projection kept in the same transaction as the postings. It is not the audit trail. Two more deferred triggers (`account_balance_matches_postings`, `posting_balance_matches_account`) reject a commit when the projection disagrees with the signed sum of the account's postings: credits increase a wallet, and debits increase cash. Statements are read from the postings.
+
+## Idempotency
+
+`POST /api/v1/transfers` requires an `Idempotency-Key` of 1 to 128 characters. The service hashes the canonical request (`source|destination|amount|currency`) with SHA-256. It writes the key, the hash, the transfer id and the journal entry id in the same transaction as the balance update and the postings.
+
+The idempotency row is inserted and flushed before the wallets are locked. A second request with the same key blocks on the primary key until the first transaction commits or rolls back:
+
+- Same key and same hash returns the original receipt (`201`) and does not post again.
+- Same key and a different hash returns `409 Conflict`.
+- A rejected transfer (validation, unknown account, insufficient funds) rolls the idempotency row back, so the key can be reused after the caller fixes the request.
+- Only a duplicate idempotency-key violation is treated as a replay. Other integrity failures, including the balance trigger, are never turned into a successful retry. Constraint violations are reported as `409`.
+
+## Locking
+
+Transfers run at PostgreSQL `READ COMMITTED`. Before checking funds or changing a balance, `AccountLocks` loads each involved account, then refreshes it with `PESSIMISTIC_WRITE`, in ascending UUID string order. Opening balances lock the new wallet and the cash control account the same way.
+
+The refresh matters. A cash control account may already be loaded by its system key, and a new wallet is already in the persistence context after insert. A plain `SELECT ... FOR UPDATE` without a refresh keeps the stale snapshot, and Hibernate then fails with a version conflict instead of waiting for the latest committed balance. Refreshing under the lock replaces that snapshot once the row lock is held.
+
+Locking in one global order prevents deadlocks between A→B and B→A transfers, and between a transfer and an opening balance on the same wallet. `@Version` stays on `Account` as a stale-write check on `UPDATE`.
+
+If two requests race to create the first cash control account for a currency, the unique `system_key` constraint fails the loser, and the whole account-creation transaction is retried. Transfers and account creation retry transient lock and version conflicts up to 5 attempts in total, so a contended transfer is not reported as a server error while the funds are still there.
+
+## Append-only audit
+
+`JournalEntry` and `Posting` are `@Immutable` in Hibernate. The triggers `journal_entries_append_only` and `postings_append_only` reject `UPDATE` and `DELETE` in PostgreSQL. Foreign keys use `ON DELETE RESTRICT`. The balance column can change; the posting history cannot.
+
+## Out of scope
+
+This is an internal ledger demonstration, not a payment rail. Authentication, multi-tenancy, FX, fees, settlement, reversals and retention policy are out of scope. Opening balances are demo funding entries against the internal cash control account.
