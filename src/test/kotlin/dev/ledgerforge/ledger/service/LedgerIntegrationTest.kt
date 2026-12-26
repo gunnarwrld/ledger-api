@@ -32,6 +32,7 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.sql.Connection
+import java.sql.SQLException
 import java.time.Duration
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
@@ -362,6 +363,54 @@ class LedgerIntegrationTest
 
             assertEquals(1_000L, balanceOf(source))
             assertEquals(0L, countTransferEntries())
+            assertLedgerInvariants()
+        }
+
+        @Test
+        fun `postgres rejects deletes from both journal tables with the append-only trigger`() {
+            val wallet = createAccount("Keeper", "SEK", 500)
+            val entryId = jdbc.queryForObject("select id from journal_entries", UUID::class.java)
+            val postingId = jdbc.queryForObject("select id from postings where account_id = ?", UUID::class.java, wallet)
+
+            val postingDelete =
+                assertThrows(DataAccessException::class.java) {
+                    jdbc.update("delete from postings where id = ?", postingId)
+                }
+            val entryDelete =
+                assertThrows(DataAccessException::class.java) {
+                    jdbc.update("delete from journal_entries where id = ?", entryId)
+                }
+
+            // A foreign key can also block deletion of an entry. Verify the actual rule that fired.
+            for (failure in listOf(postingDelete, entryDelete)) {
+                val cause = failure.mostSpecificCause as SQLException
+                assertEquals("P0001", cause.sqlState)
+                assertTrue(cause.message.orEmpty().contains("append-only"))
+            }
+            assertEquals(1L, countEntries("OPENING_BALANCE"))
+            assertEquals(2L, jdbc.queryForObject("select count(*) from postings where entry_id = ?", Long::class.java, entryId))
+            assertEquals(500L, balanceOf(wallet))
+            assertLedgerInvariants()
+        }
+
+        @Test
+        fun `opening balance at the limit succeeds and one more unit rolls back the entire account`() {
+            val wallet = createAccount("At the limit", "SEK", Long.MAX_VALUE)
+            assertEquals(Long.MAX_VALUE, cashBalance("SEK"))
+
+            val rejected =
+                postJson(
+                    "/api/v1/accounts",
+                    """{"name":"One too many","currencyCode":"SEK","openingBalanceMinor":1}""",
+                )
+
+            assertProblem(rejected, HttpStatus.UNPROCESSABLE_ENTITY)
+            assertTrue(JsonPath.read<String>(rejected.body, "$.detail").contains("exceeds the supported range"))
+            assertEquals(2L, jdbc.queryForObject("select count(*) from accounts", Long::class.java))
+            assertEquals(1L, countEntries("OPENING_BALANCE"))
+            assertEquals(2L, jdbc.queryForObject("select count(*) from postings", Long::class.java))
+            assertEquals(Long.MAX_VALUE, balanceOf(wallet))
+            assertEquals(Long.MAX_VALUE, cashBalance("SEK"))
             assertLedgerInvariants()
         }
 
