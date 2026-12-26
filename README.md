@@ -1,9 +1,22 @@
 # Ledger Forge API
 
-[![CI](https://github.com/gunnarwrld/ledger-api/actions/workflows/ci.yml/badge.svg)](https://github.com/gunnarwrld/ledger-api/actions/workflows/ci.yml)
-[![Coverage](.github/badges/coverage.svg)](https://github.com/gunnarwrld/ledger-api/actions/workflows/ci.yml)
+A Kotlin and Spring Boot REST service for a small, auditable wallet ledger. It stores money as signed 64-bit integer minor units, writes every movement as a balanced double-entry journal in PostgreSQL, and serializes concurrent wallet changes with database row locks.
 
-A Kotlin and Spring Boot REST service for a small, auditable wallet ledger. It stores money as signed 64-bit **integer minor units**, persists balanced journal entries in PostgreSQL, and serializes concurrent wallet mutations with database row locks.
+**Kotlin · Spring Boot 4 · PostgreSQL 17 · Flyway · Testcontainers**
+
+[![CI](https://github.com/gunnarwrld/ledger-api/actions/workflows/ci.yml/badge.svg)](https://github.com/gunnarwrld/ledger-api/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+> **Status:** a working internal-ledger demo that runs locally with Docker Compose. It is not a payment rail, and this repository documents no hosted instance.
+
+## Highlights
+
+- **Double entry, checked twice.** Each journal entry needs at least two postings in one currency with equal debit and credit totals. The application checks this before insert, and deferred PostgreSQL constraint triggers check the finished entry again at commit. Proven by `JournalEntryRulesTest` (3 cases) and `postgres rejects journal mutation and unbalanced entries`.
+- **Integer minor units only.** No floating-point amount enters the API or the ledger: `1250` `SEK` means 12.50 SEK. Exact arithmetic turns a balance overflow into `422`; no test covers the overflow path.
+- **Idempotent transfers.** `POST /api/v1/transfers` stores the key, request hash and receipt in the same transaction as the postings. Proven by `replaying the same idempotency key returns the original receipt and posts once`, `reusing an idempotency key for a different transfer conflicts and does not post again`, `a failed transfer does not consume the idempotency key` and `concurrent retries of one idempotency key post the transfer once` (16 parallel requests, one posting).
+- **Row locks in one global order.** Every involved account is locked with `PESSIMISTIC_WRITE` in ascending UUID order and refreshed under the lock. Proven by `concurrent transfers cannot overdraw and keep the projection consistent` (24 parallel transfers, exactly 10 succeed), `opposite concurrent transfers do not lose updates or deadlock` (40 transfers) and `concurrent opening balances keep the cash control account consistent` (12 wallets).
+- **Append-only audit trail.** Database triggers reject `UPDATE` and `DELETE` on journal entries and postings, and reject a commit where a stored balance disagrees with its postings. `postgres rejects journal mutation and unbalanced entries` covers a changed posting and a changed balance; no test tries a `DELETE`.
+- **RFC 9457 errors.** Errors are Problem Details responses. Proven by `account validation failures use problem details` and `transfer validation and missing accounts use problem details`.
 
 ## Architecture
 
@@ -21,76 +34,51 @@ AccountService           TransferService
         append-only triggers, deferred balance checks
 ```
 
-The API process is stateless. PostgreSQL is the source of truth: Flyway creates the tables and triggers, Hibernate validates the mapping, and each command commits the balance projection and its journal together. Springdoc serves the interactive API docs. Actuator exposes readiness so Compose (or a platform probe) can tell when Flyway has finished and the database is reachable.
+The API process is stateless. PostgreSQL is the source of truth: Flyway creates the tables and triggers, Hibernate only validates the mapping, and each command commits the balance projection and its journal together. Actuator exposes a readiness probe that the Compose health check uses.
+
+The full reasoning behind double entry, idempotency, locking and the audit trail is in [docs/design-decisions.md](docs/design-decisions.md).
 
 Checked-in contract: [`openapi.yaml`](openapi.yaml). Runtime docs: `http://localhost:8080/swagger-ui` and `http://localhost:8080/v3/api-docs`.
 
-## Design decisions
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/api/v1/accounts` | Create a wallet, optionally with an opening balance (`201`) |
+| `GET` | `/api/v1/accounts/{id}` | Read account metadata and current balance |
+| `GET` | `/api/v1/accounts/{id}/balance` | Read the integer balance and currency |
+| `GET` | `/api/v1/accounts/{id}/statement` | Read the latest 500 posting lines, oldest first |
+| `POST` | `/api/v1/transfers` | Move money between two wallets of one currency (`201`) |
 
-### Double entry
+`POST /api/v1/transfers` requires an `Idempotency-Key` header of 1 to 128 characters. The same key with the same request returns the original receipt without posting again. The same key with a different request returns `409`. A rejected transfer does not use up its key.
 
-Every movement is a journal entry with at least two postings. The application checks the invariant before insert: one currency, positive minor-unit amounts, and equal debit and credit totals. A deferred PostgreSQL constraint trigger checks the completed entry again at commit, so a partial insert cannot land.
+| Status | When |
+| --- | --- |
+| `400` | Invalid body or path, missing, blank or too long `Idempotency-Key`, same source and destination, currency mismatch |
+| `404` | Unknown account |
+| `409` | Idempotency key reused with a different request, or another database constraint conflict |
+| `422` | Insufficient funds or balance overflow |
 
-An opening balance debits a per-currency cash asset and credits the customer-wallet liability. A transfer debits the source wallet and credits the destination wallet. No floating-point amount enters the API or the ledger. `1250` `SEK` means 12.50 SEK.
+[Forge Wallet](https://github.com/gunnarwrld/forge-wallet-android) is an offline-first Android client that sends transfers to this API with idempotency keys.
 
-`accounts.balance_minor` is a transactionally maintained read projection, not the audit trail. A second deferred trigger rejects a commit when that projection disagrees with the signed sum of immutable postings (credits increase a wallet, debits increase cash). Statements are read from the postings.
+## Quick start
 
-### Idempotency
-
-`POST /api/v1/transfers` requires an `Idempotency-Key` of 1 to 128 characters. The service hashes the canonical request (`source|destination|amount|currency`) with SHA-256 and writes the key, hash, transfer id, and journal id in the **same transaction** as the balance update and postings.
-
-The idempotency row is inserted before the wallets are locked. A second request with the same key blocks on the primary key until the first transaction commits or rolls back:
-
-- Same key and same hash returns the original receipt and does not post again.
-- Same key and a different hash returns `409 Conflict`.
-- A rejected transfer (validation, unknown account, insufficient funds) rolls the idempotency row back, so the key can be reused after the caller fixes the request.
-- Only a duplicate `idempotency_records` primary key is treated as a replay. Other integrity failures, including the balance trigger, are not turned into a successful retry.
-
-### Locking strategy
-
-Transfers and opening balances run at PostgreSQL `READ COMMITTED`. Before checking funds or changing a balance, the service locks every involved account with `PESSIMISTIC_WRITE` and **refreshes** the managed entity, in ascending UUID string order.
-
-The refresh matters. A cash-control account may already be loaded by its system key, and a new wallet is already in the persistence context after insert. A later `SELECT ... FOR UPDATE` that does not refresh keeps the stale version; Hibernate then aborts with a conflicting-version error instead of waiting for the latest committed balance. Refreshing under the lock replaces that snapshot after the row lock is acquired.
-
-Locking in one global order prevents deadlocks between A→B and B→A transfers, and between a transfer and an opening balance that touches the same wallet. `@Version` remains a stale-write check on the `UPDATE`. If two requests race to create the first cash-control row for a currency, the `system_key` unique constraint fails the loser and the whole account-creation transaction is retried. Transient lock and optimistic-lock failures are retried a small number of times so a contended transfer is not reported as a server error when the funds are still available.
-
-### Append-only audit
-
-Journal entries and postings are immutable in Hibernate and protected from `UPDATE` and `DELETE` by PostgreSQL triggers. Foreign keys use `ON DELETE RESTRICT`. The balance column can change; the posting history cannot.
-
-This is an internal ledger demonstration, not a payment rail. Authentication, multi-tenancy, FX, fees, settlement, reversals, and retention policy are out of scope. Opening balances are demo funding entries against an internal cash control account.
-
-## Requirements
-
-- JDK 21
-- Docker with Compose, for the app stack and for tests
-- Internet access the first time Gradle resolves dependencies
-
-The project compiles bytecode for Java 21. Gradle Wrapper pins the build distribution.
-
-## Run locally
-
-Start PostgreSQL and the API. Compose waits until Postgres accepts connections, then until the app's readiness probe succeeds:
+You need Docker with Compose. JDK 21 is needed only to run Gradle on the host. The first build downloads images and Gradle dependencies; after that the demo needs no outside service and has no time limit.
 
 ```bash
-docker compose up --build -d
-docker compose ps
+docker compose up --build -d --wait
 ```
 
-The compose file uses `ledger` / `ledger` credentials for local development only. Flyway applies the schema at startup. The API listens on `http://localhost:8080`. Readiness is `http://localhost:8080/actuator/health/readiness`.
+The command returns once Flyway has applied the schema and `http://localhost:8080/actuator/health/readiness` answers. PostgreSQL is published on port `5432` with `ledger` / `ledger` credentials, for local development only. Data lives in the `ledger-postgres-data` volume; `docker compose down -v` removes it.
 
-To run the API from Gradle against the Compose database instead of the app container:
+To run the API from Gradle against the Compose database instead:
 
 ```bash
 docker compose up -d postgres
 ./gradlew bootRun
 ```
 
-Override the database with `DB_URL`, `DB_USER`, and `DB_PASSWORD` when it is not the local default.
+Override the database with `DB_URL`, `DB_USER` and `DB_PASSWORD`, and the port with `PORT`.
 
-## Example flow
-
-Create two wallets. Opening balances are expressed in the currency's minor unit (SEK uses öre):
+Create two wallets, then transfer between them with a stable key:
 
 ```bash
 curl -sS -X POST http://localhost:8080/api/v1/accounts \
@@ -100,63 +88,37 @@ curl -sS -X POST http://localhost:8080/api/v1/accounts \
 curl -sS -X POST http://localhost:8080/api/v1/accounts \
   -H 'Content-Type: application/json' \
   -d '{"name":"Savings","currencyCode":"SEK","openingBalanceMinor":0}'
-```
 
-Use the returned account IDs in a transfer. Keep the key stable if retrying after a timeout:
-
-```bash
 curl -i -X POST http://localhost:8080/api/v1/transfers \
   -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: savings-transfer-001' \
   -d '{"sourceAccountId":"<everyday-id>","destinationAccountId":"<savings-id>","amountMinor":1250,"currencyCode":"SEK"}'
-```
 
-Read the balance or the latest 500 posting lines:
-
-```bash
 curl -sS http://localhost:8080/api/v1/accounts/<account-id>/balance
 curl -sS http://localhost:8080/api/v1/accounts/<account-id>/statement
 ```
 
-### HTTP surface
+## Tests and CI
 
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `POST` | `/api/v1/accounts` | Create a wallet and optionally post an opening balance |
-| `GET` | `/api/v1/accounts/{id}` | Read account metadata and current balance |
-| `GET` | `/api/v1/accounts/{id}/balance` | Read integer balance and currency |
-| `GET` | `/api/v1/accounts/{id}/statement` | Read up to 500 recent immutable posting lines |
-| `POST` | `/api/v1/transfers` | Transfer between wallets with an idempotency key |
+[![Coverage](.github/badges/coverage.svg)](https://github.com/gunnarwrld/ledger-api/actions/workflows/ci.yml)
 
-Insufficient funds and balance overflow return `422`. An idempotency-key payload conflict returns `409`. Invalid input, including a missing or blank `Idempotency-Key`, returns `400`. A missing account returns `404`. Errors use RFC 9457 Problem Details.
-
-## Tests
-
-Integration tests start PostgreSQL 17 with Testcontainers and run Flyway, including the append-only and balance triggers. Docker must be running. Unit tests for the journal rules do not need a database.
+The suite has 14 test cases: 3 unit tests for the journal rules, which need no database, and 11 integration tests that start PostgreSQL 17 with Testcontainers and run the real Flyway migrations, triggers included. Docker must be running.
 
 ```bash
 ./gradlew test
+./gradlew check                            # adds ktlint and detekt
+./gradlew koverXmlReport koverHtmlReport   # coverage in build/reports/kover
 ```
 
-`./gradlew check` also runs ktlint and detekt. Coverage is Kover:
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on pull requests and on pushes to `master`. It runs `./gradlew check` with the Kover reports, writes a test and coverage summary, fails if the committed coverage badge disagrees with the Kover line coverage, uploads the reports as an artifact and builds the container image. After a coverage change, refresh the badge with `python3 scripts/ci_summary.py --write`.
 
-```bash
-./gradlew koverXmlReport koverHtmlReport
-```
+## Limits
 
-HTML output is `build/reports/kover/html/index.html`. The line-coverage badge in this README is generated from the Kover XML report:
-
-```bash
-python3 scripts/ci_summary.py --write
-```
-
-## Continuous integration
-
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on pull requests and on pushes to `master`. It runs `./gradlew check` (ktlint, detekt, and the full test suite), publishes the JUnit and Kover reports as a workflow artifact and a job summary, checks that the coverage badge matches the report, and builds the application image.
-
-## Related projects
-
-- [Forge Wallet](https://github.com/gunnarwrld/forge-wallet-android) — an offline-first Android client that sends transfers to this API with idempotency keys.
+- An internal ledger demo: no authentication, multi-tenancy, FX, fees, settlement, reversals or retention policy. Do not expose it publicly.
+- Opening balances are demo funding entries against an internal cash control account per currency.
+- Transfers run only between two customer wallets of the same currency.
+- Statements return at most the latest 500 posting lines, with no paging.
+- Contended transfers are retried up to 5 attempts on transient lock or version conflicts; after that the error reaches the caller.
 
 ## License
 
