@@ -25,11 +25,17 @@ class AccountLocks(
         ids
             .distinct()
             .sortedBy(UUID::toString)
-            .associateWith(::lock)
+            .associateWith { lock(it, LockModeType.PESSIMISTIC_WRITE) }
 
-    private fun lock(id: UUID): Account {
+    /** `FOR SHARE`: waits for the wallet's writers and keeps new ones out until the transaction ends. */
+    fun lockShared(id: UUID): Account = lock(id, LockModeType.PESSIMISTIC_READ)
+
+    private fun lock(
+        id: UUID,
+        mode: LockModeType,
+    ): Account {
         val account = accounts.findById(id).orElseThrow { AccountNotFoundException(id) }
-        entityManager.refresh(account, LockModeType.PESSIMISTIC_WRITE)
+        entityManager.refresh(account, mode)
         return account
     }
 }
