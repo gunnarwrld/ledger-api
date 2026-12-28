@@ -1,6 +1,8 @@
 package dev.ledgerforge.ledger.service
 
 import com.jayway.jsonpath.JsonPath
+import dev.ledgerforge.ledger.domain.TransferIdempotency
+import dev.ledgerforge.ledger.persistence.TransferIdempotencyRepository
 import dev.ledgerforge.ledger.support.PostgresTestcontainersConfiguration
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertThrows
@@ -12,6 +14,7 @@ import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.test.web.server.LocalServerPort
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
 import org.springframework.dao.DataAccessException
+import org.springframework.dao.DataIntegrityViolationException
 import org.springframework.http.HttpHeaders
 import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType
@@ -54,6 +57,7 @@ class LedgerIntegrationTest
     constructor(
         private val jdbc: JdbcTemplate,
         private val mvc: MockMvc,
+        private val idempotency: TransferIdempotencyRepository,
     ) {
         @LocalServerPort
         private var port: Int = 0
@@ -155,6 +159,19 @@ class LedgerIntegrationTest
             assertEquals(500L, balanceOf(donor))
             assertEquals(2L, countTransferEntries())
             assertLedgerInvariants()
+        }
+
+        @Test
+        fun `a second receipt for a committed idempotency key is refused, not merged`() {
+            val source = createAccount("Source", "SEK", 5_000)
+            val destination = createAccount("Destination", "SEK", 0)
+            assertEquals(HttpStatus.CREATED, postTransfer("taken-key", source, destination, 100, "SEK").statusCode)
+
+            // What a request does when another one commits the key after its first lookup.
+            assertThrows(DataIntegrityViolationException::class.java) {
+                idempotency.saveAndFlush(TransferIdempotency(idempotencyKey = "taken-key", requestHash = "same-request"))
+            }
+            assertEquals(1L, countIdempotencyRecords())
         }
 
         @Test
