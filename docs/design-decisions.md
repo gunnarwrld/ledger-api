@@ -35,6 +35,18 @@ Locking in one global order prevents deadlocks between A→B and B→A transfers
 
 If two requests race to create the first cash control account for a currency, the unique `system_key` constraint fails the loser, and the whole account-creation transaction is retried. Transfers and account creation retry transient lock and version conflicts up to 5 attempts in total, so a contended transfer is not reported as a server error while the funds are still there.
 
+## Holds
+
+A hold reserves part of one wallet's posted balance for a limited time. Creating, capturing, or releasing a hold does not write a journal entry. Posted `balanceMinor` changes only when a transfer posts. Available funds are `balanceMinor` minus the remaining amount of unexpired `ACTIVE` holds, computed under the account row lock.
+
+`POST /api/v1/holds` requires an `Idempotency-Key`. The hold row stores that key, so a retry with the same body returns the original hold and a retry with a different body returns `409`. A plain transfer must fit in available funds. A transfer that names `holdId` draws from that hold's remaining amount and may capture the same hold more than once until it is `EXHAUSTED`. Capture uses the same exactly-once transfer pipeline as any other transfer; the request hash appends `|hold:<id>` only when `holdId` is present, so existing keys keep the same hash.
+
+Lock order is always accounts first, in UUID string order, then the hold row. Before any funds check the service marks that account's due holds `EXPIRED`. Expiry is therefore correct even if the scheduled sweeper has not run. The sweeper only tidies remaining due rows, in batches of 200 with `FOR UPDATE SKIP LOCKED`. A deferred trigger rejects a commit when active hold remaining exceeds the posted balance.
+
+Account and balance reads run at `READ COMMITTED` whatever the datasource default is, and take no lock at first. Posted and held amounts come from one statement, with holds counted when they expire after the time sampled just before it. If a counted hold expires before the statement ends, money may have moved since that time, so the read is repeated. After four such reads the last one takes a share lock on the wallet row first: transfers and hold changes for that wallet wait until it ends, and it reports the amounts at its own time. A read therefore never fails because holds expire during it.
+
+Default hold lifetime is 15 minutes and the maximum is 7 days. An account may have at most 20 active holds.
+
 ## Append-only audit
 
 `JournalEntry` and `Posting` are `@Immutable` in Hibernate. The triggers `journal_entries_append_only` and `postings_append_only` reject `UPDATE` and `DELETE` in PostgreSQL. Foreign keys use `ON DELETE RESTRICT`. The balance column can change; the posting history cannot.

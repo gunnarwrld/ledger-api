@@ -38,3 +38,12 @@ springdoc:
     path: /v3/api-docs
   swagger-ui:
     path: /swagger-ui
+
+ledger:
+  holds:
+    default-ttl: PT15M
+    max-ttl: P7D
+    max-active-per-account: 20
+    sweep-interval: PT30S
+    sweep-batch-size: 200
+    list-limit: 100

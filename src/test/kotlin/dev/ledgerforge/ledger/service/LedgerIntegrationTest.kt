@@ -46,6 +46,7 @@ import java.util.concurrent.TimeUnit
         "spring.datasource.hikari.connection-timeout=10000",
         "server.error.include-message=always",
         "server.error.include-binding-errors=always",
+        "spring.task.scheduling.enabled=false",
     ],
 )
 class LedgerIntegrationTest
@@ -62,7 +63,7 @@ class LedgerIntegrationTest
         @BeforeEach
         fun clearLedger() {
             jdbc.execute(
-                "TRUNCATE TABLE idempotency_records, postings, journal_entries, accounts RESTART IDENTITY CASCADE",
+                "TRUNCATE TABLE holds, idempotency_records, postings, journal_entries, accounts RESTART IDENTITY CASCADE",
             )
         }
 
