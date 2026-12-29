@@ -128,4 +128,4 @@ CI runs 74 test cases, counting each parametrized case. Five are unit tests for 
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
