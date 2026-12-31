@@ -830,6 +830,50 @@ class HoldCreateLockRaceIntegrationTest
             )
         }
 
+        @Test
+        fun `two creates with one key that wait for the same wallet return one hold`() {
+            val wallet = createAccount("Wallet", 1_000)
+            val executor = Executors.newFixedThreadPool(2)
+            try {
+                dataSource.connection.use { blocker ->
+                    blocker.autoCommit = false
+                    blocker.prepareStatement("select id from accounts where id = ? for update").use { statement ->
+                        statement.setObject(1, wallet)
+                        statement.executeQuery().close()
+                    }
+                    val creates = List(2) { executor.submit<MockHttpServletResponse> { postHold("same-key", wallet, 600, 60) } }
+                    // Both have looked for the key and found nothing before either of them can insert.
+                    awaitWaitingOnLocks(2, creates)
+                    blocker.commit()
+
+                    val responses = creates.map { it.get(30, TimeUnit.SECONDS) }
+                    assertEquals(listOf(201, 201), responses.map { it.status }, responses.joinToString { it.contentAsString })
+                    assertEquals(1, responses.map { JsonPath.read<String>(it.contentAsString, "$.id") }.distinct().size)
+                }
+            } finally {
+                executor.shutdownNow()
+            }
+            assertEquals(1L, jdbc.queryForObject("select count(*) from holds", Long::class.java))
+        }
+
+        private fun awaitWaitingOnLocks(
+            expected: Long,
+            work: List<Future<*>>,
+        ) {
+            val deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos()
+            while (System.nanoTime() < deadline) {
+                check(work.none { it.isDone }) { "a create finished without waiting for the wallet" }
+                val waiting =
+                    jdbc.queryForObject(
+                        "select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'",
+                        Long::class.java,
+                    )!!
+                if (waiting >= expected) return
+                Thread.sleep(20)
+            }
+            error("fewer than $expected creates started waiting for the wallet")
+        }
+
         private fun postHold(
             key: String,
             accountId: UUID,
