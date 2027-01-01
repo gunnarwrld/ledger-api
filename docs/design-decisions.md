@@ -16,6 +16,8 @@ No floating-point amount enters the API or the ledger. `1250` `SEK` means 12.50 
 
 ## Idempotency
 
+`POST /api/v1/accounts` accepts an optional `Idempotency-Key` of 1 to 128 characters. Without the header it creates a new wallet on every call. With the key, the service hashes the trimmed name, the currency and the opening balance. The name is length-prefixed so a name that contains `|` cannot imitate another field. The key, hash, account id and created time live in `account_creation_keys`, not in `idempotency_records`. The key row is inserted and flushed before the account row; the foreign key to `accounts` is deferrable, as in the transfer receipt. A replay returns `201` and the same `Location`. The body is the account as it is now, with posted, held and available amounts from the same read as `GET /api/v1/accounts/{id}`, so a later transfer or hold is visible. The same key with a different hash returns `409`. A refused request rolls the key row back.
+
 `POST /api/v1/transfers` requires an `Idempotency-Key` of 1 to 128 characters. The service hashes the canonical request (`source|destination|amount|currency`) with SHA-256. It writes the key, the hash, the transfer id and the journal entry id in the same transaction as the balance update and the postings.
 
 The idempotency row is inserted and flushed before the wallets are locked. A second request with the same key blocks on the primary key until the first transaction commits or rolls back:
@@ -42,6 +44,10 @@ A hold reserves part of one wallet's posted balance for a limited time. Creating
 `POST /api/v1/holds` requires an `Idempotency-Key`. The hold row stores that key, so a retry with the same body returns the original hold and a retry with a different body returns `409`. A plain transfer must fit in available funds. A transfer that names `holdId` draws from that hold's remaining amount and may capture the same hold more than once until it is `EXHAUSTED`. Capture uses the same exactly-once transfer pipeline as any other transfer; the request hash appends `|hold:<id>` only when `holdId` is present, so existing keys keep the same hash.
 
 Lock order is always accounts first, in UUID string order, then the hold row. Hold creation locks the wallet before it samples the clock or inserts the hold, so a wait that crosses another hold's expiry uses the later time and the new lifetime starts then. Before any funds check the service marks that account's due holds `EXPIRED`. Expiry is therefore correct even if the scheduled sweeper has not run. The sweeper only tidies remaining due rows, in batches of 200 with `FOR UPDATE SKIP LOCKED`. A deferred trigger rejects a commit when active hold remaining exceeds the posted balance.
+
+`GET /api/v1/holds/{id}` and the list of active holds write nothing and take no wallet lock. Both compare `expiresAt` with the clock, so a hold past its deadline reads as `EXPIRED`, or is left out of the list, before the sweep has marked its row.
+
+The sum of active holds is a `numeric` in PostgreSQL and a `BigDecimal` in Kotlin, both in the service and in the trigger that guards the balance (`V4`). Holds whose sum does not fit in 64 bits are refused as missing funds.
 
 Account and balance reads run at `READ COMMITTED` whatever the datasource default is, and take no lock at first. Posted and held amounts come from one statement, with holds counted when they expire after the time sampled just before it. If a counted hold expires before the statement ends, money may have moved since that time, so the read is repeated. After four such reads the last one takes a share lock on the wallet row first: transfers and hold changes for that wallet wait until it ends, and it reports the amounts at its own time. A read therefore never fails because holds expire during it.
 

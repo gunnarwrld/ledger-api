@@ -63,12 +63,12 @@ class HoldService(
         if (!transaction.accountExists(accountId)) throw AccountNotFoundException(accountId)
         val now = now()
         return holds
-            .findByAccountIdAndStatusOrderByCreatedAtDescIdDesc(
+            .findUnexpiredByAccountIdAndStatusOrderByCreatedAtDescIdDesc(
                 accountId,
                 HoldStatus.ACTIVE,
+                now,
                 PageRequest.of(0, properties.listLimit),
-            ).filter { it.expiresAt.isAfter(now) }
-            .map { HoldResponse.from(it, now) }
+            ).map { HoldResponse.from(it, now) }
     }
 
     private fun replayCommitted(
@@ -147,17 +147,16 @@ class HoldTransaction(
         if (holds.countByAccountIdAndStatus(account.id, HoldStatus.ACTIVE) > properties.maxActivePerAccount) {
             throw HoldLimitExceededException("Account already has the maximum number of active holds")
         }
-        if (holds.sumActiveRemaining(account.id) > account.balanceMinor) throw InsufficientFundsException()
+        if (holds.sumActiveRemaining(account.id) > account.balanceMinor.toBigDecimal()) {
+            throw InsufficientFundsException()
+        }
         return HoldResponse.from(hold, now)
     }
 
-    @Transactional(isolation = Isolation.READ_COMMITTED)
+    @Transactional(readOnly = true)
     fun get(id: UUID): HoldResponse {
         val hold = holds.findById(id).orElseThrow { HoldNotFoundException(id) }
-        locks.lockInOrder(listOf(hold.accountId))
-        holds.expireDue(hold.accountId, now())
-        val current = holds.findById(id).orElseThrow { HoldNotFoundException(id) }
-        return HoldResponse.from(current, now())
+        return HoldResponse.from(hold, now())
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)

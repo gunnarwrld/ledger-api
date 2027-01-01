@@ -23,25 +23,37 @@ interface HoldRepository : JpaRepository<Hold, UUID> {
     ): Hold?
 
     @Query(
-        """
-        select coalesce(sum(h.amountMinor - h.capturedMinor), 0)
-          from Hold h
-         where h.accountId = :accountId
-           and h.status = dev.ledgerforge.ledger.domain.HoldStatus.ACTIVE
-        """,
+        value =
+            """
+            select coalesce(sum(h.amount_minor - h.captured_minor), 0)
+              from holds h
+             where h.account_id = :accountId
+               and h.status = 'ACTIVE'
+            """,
+        nativeQuery = true,
     )
     fun sumActiveRemaining(
         @Param("accountId") accountId: UUID,
-    ): Long
+    ): java.math.BigDecimal
 
     fun countByAccountIdAndStatus(
         accountId: UUID,
         status: HoldStatus,
     ): Long
 
-    fun findByAccountIdAndStatusOrderByCreatedAtDescIdDesc(
-        accountId: UUID,
-        status: HoldStatus,
+    @Query(
+        """
+        select h from Hold h
+         where h.accountId = :accountId
+           and h.status = :status
+           and h.expiresAt > :now
+         order by h.createdAt desc, h.id desc
+        """,
+    )
+    fun findUnexpiredByAccountIdAndStatusOrderByCreatedAtDescIdDesc(
+        @Param("accountId") accountId: UUID,
+        @Param("status") status: HoldStatus,
+        @Param("now") now: Instant,
         pageable: Pageable,
     ): List<Hold>
 

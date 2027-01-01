@@ -51,6 +51,7 @@ import kotlin.random.Random
         "spring.task.scheduling.enabled=false",
         "ledger.holds.sweep-interval=PT24H",
         "ledger.holds.max-active-per-account=20",
+        "ledger.holds.list-limit=2",
     ],
 )
 class HoldIntegrationTest
@@ -244,6 +245,8 @@ class HoldIntegrationTest
             clock.advance(Duration.ofSeconds(31))
             expiryJob.sweep()
 
+            assertEquals("EXPIRED", jdbc.queryForObject("select status from holds where id = ?", String::class.java, due))
+            assertEquals("ACTIVE", jdbc.queryForObject("select status from holds where id = ?", String::class.java, later))
             assertEquals("EXPIRED", statusOf(due))
             assertEquals("ACTIVE", statusOf(later))
             assertEquals(100L, heldOf(wallet))

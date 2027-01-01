@@ -5,16 +5,19 @@ import dev.ledgerforge.ledger.api.BalanceResponse
 import dev.ledgerforge.ledger.api.CreateAccountRequest
 import dev.ledgerforge.ledger.api.StatementLineResponse
 import dev.ledgerforge.ledger.domain.Account
+import dev.ledgerforge.ledger.domain.AccountCreationKey
 import dev.ledgerforge.ledger.domain.AccountKind
 import dev.ledgerforge.ledger.domain.AccountNotFoundException
 import dev.ledgerforge.ledger.domain.BalanceLimitExceededException
 import dev.ledgerforge.ledger.domain.EntryType
+import dev.ledgerforge.ledger.domain.IdempotencyConflictException
 import dev.ledgerforge.ledger.domain.JournalEntry
 import dev.ledgerforge.ledger.domain.JournalEntryRules
 import dev.ledgerforge.ledger.domain.Posting
 import dev.ledgerforge.ledger.domain.PostingDraft
 import dev.ledgerforge.ledger.domain.PostingSide
 import dev.ledgerforge.ledger.domain.SystemCashAccountCreationRaceException
+import dev.ledgerforge.ledger.persistence.AccountCreationKeyRepository
 import dev.ledgerforge.ledger.persistence.AccountRepository
 import dev.ledgerforge.ledger.persistence.JournalEntryRepository
 import dev.ledgerforge.ledger.persistence.PostedAndHeld
@@ -23,8 +26,11 @@ import org.springframework.dao.DataIntegrityViolationException
 import org.springframework.dao.TransientDataAccessException
 import org.springframework.data.domain.PageRequest
 import org.springframework.stereotype.Service
+import org.springframework.transaction.PlatformTransactionManager
+import org.springframework.transaction.TransactionDefinition
 import org.springframework.transaction.annotation.Isolation
 import org.springframework.transaction.annotation.Transactional
+import org.springframework.transaction.support.TransactionTemplate
 import java.time.Clock
 import java.time.Instant
 import java.time.temporal.ChronoUnit
@@ -34,22 +40,47 @@ import java.util.UUID
 class AccountService(
     private val creation: AccountCreationTransaction,
     private val accounts: AccountRepository,
+    private val creationKeys: AccountCreationKeyRepository,
     private val postings: PostingRepository,
     private val locks: AccountLocks,
     private val clock: Clock,
+    transactionManager: PlatformTransactionManager,
 ) {
-    fun create(request: CreateAccountRequest): AccountResponse {
+    private val readCommitted =
+        TransactionTemplate(transactionManager).apply {
+            isolationLevel = TransactionDefinition.ISOLATION_READ_COMMITTED
+        }
+
+    fun create(
+        request: CreateAccountRequest,
+        idempotencyKey: String? = null,
+    ): AccountResponse {
+        if (idempotencyKey != null) {
+            require(idempotencyKey.isNotBlank() && idempotencyKey.length <= 128) {
+                "Idempotency-Key must contain 1 to 128 characters"
+            }
+        }
+        val currency = requireIsoCurrency(request.currencyCode)
+        // The name comes with its length, so a name cannot imitate another field.
+        val name = request.name.trim()
+        val receipt =
+            idempotencyKey?.let { CreationReceipt(it, sha256("${name.length}:$name:$currency:${request.openingBalanceMinor}")) }
+        receipt?.let { replay(it) }?.let { return it }
         var last: RuntimeException? = null
         repeat(TRANSIENT_ATTEMPTS) { attempt ->
             try {
-                return creation.create(request)
+                return creation.create(request, receipt)
             } catch (exception: SystemCashAccountCreationRaceException) {
                 last = exception
-                val key = "CASH:${requireIsoCurrency(request.currencyCode)}"
-                val winnerVisible = accounts.findBySystemKey(key) != null
+                val cashKey = "CASH:$currency"
+                val winnerVisible = accounts.findBySystemKey(cashKey) != null
                 if (!winnerVisible && attempt == TRANSIENT_ATTEMPTS - 1) {
                     throw exception.cause as? DataIntegrityViolationException ?: exception
                 }
+            } catch (exception: DataIntegrityViolationException) {
+                // Another request with this key committed first: answer with its account.
+                if (receipt == null || !isCreationKeyConflict(exception)) throw exception
+                return replay(receipt) ?: throw exception
             } catch (exception: TransientDataAccessException) {
                 last = exception
                 if (attempt == TRANSIENT_ATTEMPTS - 1) throw exception
@@ -57,6 +88,17 @@ class AccountService(
         }
         throw last ?: IllegalStateException("account creation failed")
     }
+
+    private fun replay(receipt: CreationReceipt): AccountResponse? {
+        val existing = creationKeys.findById(receipt.key).orElse(null) ?: return null
+        if (existing.requestHash != receipt.hash) throw IdempotencyConflictException()
+        // get() needs its transaction, and a call inside this class does not pass the proxy.
+        return readCommitted.execute { get(existing.accountId) }
+    }
+
+    private fun isCreationKeyConflict(exception: DataIntegrityViolationException): Boolean =
+        generateSequence<Throwable>(exception) { it.cause }
+            .any { it.message.orEmpty().contains("account_creation_keys_pkey") }
 
     // READ COMMITTED: every statement must see the commits made before it (see postedAndHeld).
     // Not read-only, because its last attempt takes a share lock that PostgreSQL refuses there.
@@ -119,20 +161,44 @@ class AccountService(
     }
 }
 
+/** An idempotency key and the hash of the request it was sent with. */
+data class CreationReceipt(
+    val key: String,
+    val hash: String,
+)
+
 @Service
 class AccountCreationTransaction(
     private val accounts: AccountRepository,
+    private val creationKeys: AccountCreationKeyRepository,
     private val locks: AccountLocks,
     private val journalEntries: JournalEntryRepository,
     private val postings: PostingRepository,
+    private val clock: Clock,
 ) {
     @Transactional
-    fun create(request: CreateAccountRequest): AccountResponse {
+    fun create(
+        request: CreateAccountRequest,
+        receipt: CreationReceipt? = null,
+    ): AccountResponse {
         val currency = requireIsoCurrency(request.currencyCode)
         require(request.openingBalanceMinor >= 0) { "Opening balance cannot be negative" }
+        val accountId = UUID.randomUUID()
+        if (receipt != null) {
+            // First, so that a second request with this key waits here for the outcome of this one.
+            creationKeys.saveAndFlush(
+                AccountCreationKey(
+                    idempotencyKey = receipt.key,
+                    requestHash = receipt.hash,
+                    accountId = accountId,
+                    createdAt = clock.instant().truncatedTo(ChronoUnit.MICROS),
+                ),
+            )
+        }
         val customer =
             accounts.saveAndFlush(
                 Account(
+                    id = accountId,
                     name = request.name.trim(),
                     currencyCode = currency,
                     kind = AccountKind.CUSTOMER_WALLET,

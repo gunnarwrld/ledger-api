@@ -43,7 +43,7 @@ Checked-in contract: [`openapi.yaml`](openapi.yaml). Runtime docs: `http://local
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `POST` | `/api/v1/accounts` | Create a wallet, optionally with an opening balance (`201`) |
+| `POST` | `/api/v1/accounts` | Create a wallet, optionally with an opening balance and an idempotency key (`201`) |
 | `GET` | `/api/v1/accounts/{id}` | Read account metadata with posted, held and available amounts |
 | `GET` | `/api/v1/accounts/{id}/balance` | Read the posted, held and available amounts and the currency |
 | `GET` | `/api/v1/accounts/{id}/statement` | Read the latest 500 posting lines, oldest first |
@@ -53,7 +53,7 @@ Checked-in contract: [`openapi.yaml`](openapi.yaml). Runtime docs: `http://local
 | `POST` | `/api/v1/holds/{id}/release` | Release a hold; a retry returns the current hold |
 | `POST` | `/api/v1/transfers` | Move money between two wallets of one currency (`201`), optionally from a hold (`holdId`) |
 
-`POST /api/v1/transfers` and `POST /api/v1/holds` require an `Idempotency-Key` header of 1 to 128 characters. The same key with the same request returns the original receipt or hold without posting again. The same key with a different request returns `409`. A rejected request does not use up its key.
+`POST /api/v1/transfers` and `POST /api/v1/holds` require an `Idempotency-Key` header of 1 to 128 characters. `POST /api/v1/accounts` accepts the same header as optional. The same key with the same request returns the original receipt, hold or account without posting again. An account replay shows the wallet as it is now. The same key with a different request returns `409`. A rejected request does not use up its key.
 
 | Status | When |
 | --- | --- |
@@ -107,7 +107,7 @@ curl -sS http://localhost:8080/api/v1/accounts/<account-id>/statement
 
 [![Coverage](.github/badges/coverage.svg)](https://github.com/gunnarwrld/ledger-api/actions/workflows/ci.yml)
 
-CI runs 79 test cases, counting each parametrized case. Five are unit tests for the journal and hold rules and need no database. The others are integration tests that start PostgreSQL 17 with Testcontainers and run the real Flyway migrations, triggers included, so Docker must be running.
+CI runs 99 test cases, counting each parametrized case. Five are unit tests for the journal and hold rules and need no database. The others are integration tests that start PostgreSQL 17 with Testcontainers and run the real Flyway migrations, triggers included, so Docker must be running.
 
 ```bash
 ./gradlew test
