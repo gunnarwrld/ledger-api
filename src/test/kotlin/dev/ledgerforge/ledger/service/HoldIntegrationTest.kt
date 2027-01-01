@@ -484,6 +484,29 @@ class HoldIntegrationTest
         }
 
         @Test
+        fun `concurrent retries of one hold idempotency key create only one hold`() {
+            val wallet = createAccount("Everyday", 1_000)
+            val responses =
+                parallel(16) {
+                    postLive("/api/v1/holds", holdJson(wallet, 600), "same-hold-key")
+                }
+            assertTrue(responses.all { it.statusCode.value() == 201 }, responses.joinToString { describe(it) })
+            val holdIds = responses.map { JsonPath.read<String>(it.body, "$.id") }.toSet()
+            assertEquals(1, holdIds.size, responses.joinToString { describe(it) })
+            assertEquals(1L, countHolds())
+            assertEquals(600L, heldOf(wallet))
+            assertEquals(
+                1L,
+                jdbc.queryForObject("select count(*) from holds where idempotency_key = ?", Long::class.java, "same-hold-key"),
+            )
+
+            val replay = postHold("same-hold-key", wallet, 600)
+            assertEquals(HttpStatus.CREATED, replay.statusCode, replay.body)
+            assertEquals(holdIds.first(), JsonPath.read<String>(replay.body, "$.id"))
+            assertHoldInvariants()
+        }
+
+        @Test
         fun `concurrent hold creations cannot reserve more than the posted balance`() {
             val wallet = createAccount("Everyday", 1_000)
             val responses =
