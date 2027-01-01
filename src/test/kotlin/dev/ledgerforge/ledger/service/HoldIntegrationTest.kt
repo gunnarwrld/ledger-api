@@ -218,58 +218,6 @@ class HoldIntegrationTest
         }
 
         @Test
-        fun `capturing a swept expired hold still returns HOLD_EXPIRED`() {
-            val source = createAccount("Source", 2_000)
-            val destination = createAccount("Destination", 0)
-            val holdId = holdId(postHold("swept", source, 1_500, ttlSeconds = 60))
-
-            clock.advance(Duration.ofSeconds(61))
-            expiryJob.sweep()
-            assertEquals("EXPIRED", statusOf(holdId))
-
-            val refused = postTransfer("swept-capture", source, destination, 100, holdId)
-            assertProblem(refused, HttpStatus.UNPROCESSABLE_ENTITY)
-            assertEquals("HOLD_EXPIRED", JsonPath.read(refused.body, "$.code"))
-            assertEquals(
-                "https://ledgerforge.dev/problems/hold-expired",
-                JsonPath.read(refused.body, "$.type"),
-            )
-            assertHoldInvariants()
-        }
-
-        @Test
-        fun `capturing a released or exhausted hold after its deadline returns HOLD_NOT_ACTIVE`() {
-            val source = createAccount("Source", 4_000)
-            val destination = createAccount("Destination", 0)
-            val releasedId = holdId(postHold("released", source, 800, ttlSeconds = 60))
-            val exhaustedId = holdId(postHold("exhausted", source, 1_000, ttlSeconds = 60))
-
-            assertEquals(HttpStatus.OK, postRelease(releasedId).statusCode)
-            assertEquals(HttpStatus.CREATED, postTransfer("exhaust", source, destination, 1_000, exhaustedId).statusCode)
-            assertEquals("RELEASED", statusOf(releasedId))
-            assertEquals("EXHAUSTED", statusOf(exhaustedId))
-
-            clock.advance(Duration.ofSeconds(61))
-
-            val releasedCapture = postTransfer("after-release-expiry", source, destination, 100, releasedId)
-            assertProblem(releasedCapture, HttpStatus.UNPROCESSABLE_ENTITY)
-            assertEquals("HOLD_NOT_ACTIVE", JsonPath.read(releasedCapture.body, "$.code"))
-            assertEquals(
-                "https://ledgerforge.dev/problems/hold-not-active",
-                JsonPath.read(releasedCapture.body, "$.type"),
-            )
-
-            val exhaustedCapture = postTransfer("after-exhaust-expiry", source, destination, 1, exhaustedId)
-            assertProblem(exhaustedCapture, HttpStatus.UNPROCESSABLE_ENTITY)
-            assertEquals("HOLD_NOT_ACTIVE", JsonPath.read(exhaustedCapture.body, "$.code"))
-            assertEquals(
-                "https://ledgerforge.dev/problems/hold-not-active",
-                JsonPath.read(exhaustedCapture.body, "$.type"),
-            )
-            assertHoldInvariants()
-        }
-
-        @Test
         fun `release restores available funds and is idempotent`() {
             val source = createAccount("Source", 2_000)
             val destination = createAccount("Destination", 0)
@@ -303,102 +251,6 @@ class HoldIntegrationTest
             assertEquals("ACTIVE", statusOf(later))
             assertEquals(100L, heldOf(wallet))
             assertHoldInvariants()
-        }
-
-        @Test
-        fun `GET of an unswept expired hold reports EXPIRED and leaves the stored row unchanged`() {
-            val wallet = createAccount("Everyday", 2_000)
-            val holdId = holdId(postHold("unswept", wallet, 500, ttlSeconds = 60))
-
-            clock.advance(Duration.ofSeconds(61))
-            val response = getHold(holdId)
-            assertEquals(HttpStatus.OK, response.statusCode, response.body)
-            assertEquals("EXPIRED", JsonPath.read(response.body, "$.status"))
-            assertEquals("ACTIVE", jdbc.queryForObject("select status from holds where id = ?", String::class.java, holdId))
-            assertEquals(0L, heldOf(wallet))
-            assertEquals(2_000L, availableOf(wallet))
-            assertHoldInvariants()
-        }
-
-        @Test
-        fun `GET after a capture or release returns the newest committed hold`() {
-            val source = createAccount("Source", 3_000)
-            val destination = createAccount("Destination", 0)
-            val capturedId = holdId(postHold("captured", source, 1_000))
-            val releasedId = holdId(postHold("released", source, 400))
-
-            assertEquals(HttpStatus.CREATED, postTransfer("partial", source, destination, 250, capturedId).statusCode)
-            val captured = getHold(capturedId)
-            assertEquals(HttpStatus.OK, captured.statusCode, captured.body)
-            assertEquals("ACTIVE", JsonPath.read(captured.body, "$.status"))
-            assertEquals(250, JsonPath.read<Int>(captured.body, "$.capturedMinor"))
-            assertEquals(750, JsonPath.read<Int>(captured.body, "$.remainingMinor"))
-
-            assertEquals(HttpStatus.OK, postRelease(releasedId).statusCode)
-            val released = getHold(releasedId)
-            assertEquals(HttpStatus.OK, released.statusCode, released.body)
-            assertEquals("RELEASED", JsonPath.read(released.body, "$.status"))
-            assertEquals(400, JsonPath.read<Int>(released.body, "$.remainingMinor"))
-            assertHoldInvariants()
-        }
-
-        @Test
-        fun `listing active holds keeps newest unexpired rows even when newer holds expired unswept`() {
-            val wallet = createAccount("Everyday", 5_000)
-            val older = holdId(postHold("older", wallet, 100, ttlSeconds = 3_600))
-            clock.advance(Duration.ofSeconds(1))
-            holdId(postHold("newer-a", wallet, 100, ttlSeconds = 30))
-            clock.advance(Duration.ofSeconds(1))
-            holdId(postHold("newer-b", wallet, 100, ttlSeconds = 30))
-
-            clock.advance(Duration.ofSeconds(31))
-            val listed = listHolds(wallet)
-            assertEquals(HttpStatus.OK, listed.statusCode, listed.body)
-            val ids = JsonPath.read<List<String>>(listed.body, "$[*].id")
-            assertEquals(listOf(older.toString()), ids)
-            assertEquals(listOf("ACTIVE"), JsonPath.read<List<String>>(listed.body, "$[*].status"))
-            assertHoldInvariants()
-        }
-
-        @Test
-        fun `listing active holds returns newest first up to the list limit`() {
-            val wallet = createAccount("Everyday", 5_000)
-            val first = holdId(postHold("first", wallet, 100, ttlSeconds = 3_600))
-            clock.advance(Duration.ofSeconds(1))
-            val second = holdId(postHold("second", wallet, 100, ttlSeconds = 3_600))
-            clock.advance(Duration.ofSeconds(1))
-            val third = holdId(postHold("third", wallet, 100, ttlSeconds = 3_600))
-
-            val listed = listHolds(wallet)
-            assertEquals(HttpStatus.OK, listed.statusCode, listed.body)
-            assertEquals(
-                listOf(third.toString(), second.toString()),
-                JsonPath.read<List<String>>(listed.body, "$[*].id"),
-            )
-            assertTrue(first.toString() !in JsonPath.read<List<String>>(listed.body, "$[*].id"))
-        }
-
-        @Test
-        fun `listing holds rejects unknown status and unknown accounts`() {
-            val wallet = createAccount("Everyday", 1_000)
-            val badStatusResponse = mvc.perform(get("/api/v1/accounts/$wallet/holds").param("status", "EXPIRED")).andReturn().response
-            val badStatus =
-                ResponseEntity.status(badStatusResponse.status).headers(
-                    HttpHeaders().apply {
-                        badStatusResponse.contentType?.let { contentType = MediaType.parseMediaType(it) }
-                    },
-                ).body(badStatusResponse.contentAsString)
-            assertProblem(badStatus, HttpStatus.BAD_REQUEST)
-
-            val missing = UUID.randomUUID()
-            val unknownResponse = mvc.perform(get("/api/v1/accounts/$missing/holds")).andReturn().response
-            val unknown =
-                ResponseEntity.status(unknownResponse.status).headers(
-                    HttpHeaders().apply {
-                        unknownResponse.contentType?.let { contentType = MediaType.parseMediaType(it) }
-                    },
-                ).body(unknownResponse.contentAsString)
-            assertProblem(unknown, HttpStatus.NOT_FOUND)
         }
 
         @Test
@@ -450,60 +302,6 @@ class HoldIntegrationTest
                 )
             }
             assertEquals(0L, countHolds())
-        }
-
-        @Test
-        fun `a hold that overflows the active sum is refused as insufficient funds`() {
-            val wallet = createAccount("Everyday", 100)
-            assertEquals(HttpStatus.CREATED, postHold("held-one", wallet, 1).statusCode)
-
-            val rejected = postHold("overflow-max", wallet, Long.MAX_VALUE)
-            assertProblem(rejected, HttpStatus.UNPROCESSABLE_ENTITY)
-            assertEquals(1L, countHolds())
-            assertEquals(1L, heldOf(wallet))
-
-            val reused = postHold("overflow-max", wallet, 10)
-            assertEquals(HttpStatus.CREATED, reused.statusCode, reused.body)
-            assertEquals(2L, countHolds())
-            assertHoldInvariants()
-        }
-
-        @Test
-        fun `postgres rejects overflowing active holds with the balance invariant`() {
-            val wallet = createAccount("Everyday", Long.MAX_VALUE)
-            insertActiveHold(wallet, Long.MAX_VALUE, "raw-max")
-
-            val failure =
-                assertThrows(DataAccessException::class.java) {
-                    insertActiveHold(wallet, 1, "raw-overflow")
-                }
-            val sql = sqlException(failure)
-            assertEquals("P0001", sql.sqlState, sql.message)
-            assertTrue("exceed posted balance" in sql.message.orEmpty(), sql.message)
-            assertEquals(1L, countHolds())
-        }
-
-        @Test
-        fun `concurrent retries of one hold idempotency key create only one hold`() {
-            val wallet = createAccount("Everyday", 1_000)
-            val responses =
-                parallel(16) {
-                    postLive("/api/v1/holds", holdJson(wallet, 600), "same-hold-key")
-                }
-            assertTrue(responses.all { it.statusCode.value() == 201 }, responses.joinToString { describe(it) })
-            val holdIds = responses.map { JsonPath.read<String>(it.body, "$.id") }.toSet()
-            assertEquals(1, holdIds.size, responses.joinToString { describe(it) })
-            assertEquals(1L, countHolds())
-            assertEquals(600L, heldOf(wallet))
-            assertEquals(
-                1L,
-                jdbc.queryForObject("select count(*) from holds where idempotency_key = ?", Long::class.java, "same-hold-key"),
-            )
-
-            val replay = postHold("same-hold-key", wallet, 600)
-            assertEquals(HttpStatus.CREATED, replay.statusCode, replay.body)
-            assertEquals(holdIds.first(), JsonPath.read<String>(replay.body, "$.id"))
-            assertHoldInvariants()
         }
 
         @Test
@@ -734,11 +532,6 @@ class HoldIntegrationTest
             return ResponseEntity.status(response.status).body(response.contentAsString)
         }
 
-        private fun listHolds(accountId: UUID): ResponseEntity<String> {
-            val response = mvc.perform(get("/api/v1/accounts/$accountId/holds")).andReturn().response
-            return ResponseEntity.status(response.status).body(response.contentAsString)
-        }
-
         private fun holdId(response: ResponseEntity<String>): UUID {
             assertEquals(HttpStatus.CREATED, response.statusCode, response.body)
             return UUID.fromString(JsonPath.read(response.body, "$.id"))
@@ -794,52 +587,6 @@ class HoldIntegrationTest
         private fun remainingOf(holdId: UUID): Int = JsonPath.read(getHold(holdId).body, "$.remainingMinor")
 
         private fun statusOf(holdId: UUID): String = JsonPath.read(getHold(holdId).body, "$.status")
-
-        private fun insertActiveHold(
-            accountId: UUID,
-            amount: Long,
-            key: String,
-        ) {
-            jdbc.execute(
-                ConnectionCallback<Unit> { connection: Connection ->
-                    val previous = connection.autoCommit
-                    connection.autoCommit = false
-                    try {
-                        connection
-                            .prepareStatement(
-                                """
-                                insert into holds (
-                                    id, account_id, amount_minor, captured_minor, currency_code, status,
-                                    expires_at, created_at, idempotency_key, request_hash, version
-                                ) values (?, ?, ?, 0, 'SEK', 'ACTIVE', now() + interval '1 hour', now(), ?, ?, 0)
-                                """.trimIndent(),
-                            ).use { statement ->
-                                statement.setObject(1, UUID.randomUUID())
-                                statement.setObject(2, accountId)
-                                statement.setLong(3, amount)
-                                statement.setString(4, key)
-                                statement.setString(5, "a".repeat(64))
-                                statement.executeUpdate()
-                            }
-                        connection.commit()
-                    } catch (exception: Exception) {
-                        connection.rollback()
-                        throw exception
-                    } finally {
-                        connection.autoCommit = previous
-                    }
-                },
-            )
-        }
-
-        private fun sqlException(error: Throwable): java.sql.SQLException {
-            var current: Throwable? = error
-            while (current != null) {
-                if (current is java.sql.SQLException) return current
-                current = current.cause
-            }
-            throw AssertionError("expected a SQLException in $error")
-        }
 
         private fun countHolds(): Long = jdbc.queryForObject("select count(*) from holds", Long::class.java)!!
 

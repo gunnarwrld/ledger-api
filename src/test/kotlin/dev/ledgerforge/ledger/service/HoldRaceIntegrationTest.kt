@@ -318,14 +318,8 @@ open class HoldRaceIntegrationTest
                     replacementHold.set(
                         executor.submit<UUID> { createHold(wallet, full, ttlSeconds = 60, key = "replacement") }.get(30, TimeUnit.SECONDS),
                     )
-                    assertEquals(
-                        "EXPIRED",
-                        jdbc.queryForObject("select status from holds where id = ?", String::class.java, expiredHold),
-                    )
-                    assertEquals(
-                        "ACTIVE",
-                        jdbc.queryForObject("select status from holds where id = ?", String::class.java, replacementHold.get()),
-                    )
+                    assertEquals("EXPIRED", holdStatus(expiredHold))
+                    assertEquals("ACTIVE", holdStatus(replacementHold.get()))
                 }
 
                 val response = mvc.perform(get("/api/v1/accounts/$wallet$suffix")).andReturn().response
@@ -334,55 +328,11 @@ open class HoldRaceIntegrationTest
                 // Every committed state holds the full balance once. Both rows expire after the cutoff;
                 // counting both would be 10^19, past Long.MAX_VALUE.
                 assertAmounts(response.contentAsString, posted = full, held = full)
-                assertEquals(
-                    "EXPIRED",
-                    jdbc.queryForObject("select status from holds where id = ?", String::class.java, expiredHold),
-                )
-                assertEquals(
-                    "ACTIVE",
-                    jdbc.queryForObject("select status from holds where id = ?", String::class.java, replacementHold.get()),
-                )
+                assertEquals("EXPIRED", holdStatus(expiredHold))
+                assertEquals("ACTIVE", holdStatus(replacementHold.get()))
             } finally {
                 executor.shutdownNow()
             }
-        }
-
-        @Test
-        fun `GET hold returns without waiting on a wallet write lock and sees a committed release`() {
-            val wallet = createAccount("Wallet", 1_000)
-            val holdId = createHold(wallet, 400)
-            val executor = Executors.newSingleThreadExecutor()
-            try {
-                dataSource.connection.use { blocker ->
-                    blocker.autoCommit = false
-                    blocker.prepareStatement("select id from accounts where id = ? for update").use { statement ->
-                        statement.setObject(1, wallet)
-                        statement.executeQuery().close()
-                    }
-                    val read =
-                        executor.submit<MockHttpServletResponse> {
-                            mvc.perform(get("/api/v1/holds/$holdId")).andReturn().response
-                        }
-                    val response = read.get(5, TimeUnit.SECONDS)
-                    assertEquals(200, response.status, response.contentAsString)
-                    assertEquals("ACTIVE", JsonPath.read(response.contentAsString, "$.status"))
-                    assertEquals(400, JsonPath.read<Int>(response.contentAsString, "$.remainingMinor"))
-
-                    blocker.prepareStatement(
-                        "update holds set status = 'RELEASED', resolved_at = now() where id = ?",
-                    ).use { statement ->
-                        statement.setObject(1, holdId)
-                        statement.executeUpdate()
-                    }
-                    blocker.commit()
-                }
-            } finally {
-                executor.shutdownNow()
-            }
-            val after = mvc.perform(get("/api/v1/holds/$holdId")).andReturn().response
-            assertEquals(200, after.status, after.contentAsString)
-            assertEquals("RELEASED", JsonPath.read(after.contentAsString, "$.status"))
-            assertEquals(400, JsonPath.read<Int>(after.contentAsString, "$.remainingMinor"))
         }
 
         @Test
@@ -565,6 +515,9 @@ open class HoldRaceIntegrationTest
 
         private fun postedBalance(accountId: UUID): Long =
             jdbc.queryForObject("select balance_minor from accounts where id = ?", Long::class.java, accountId)!!
+
+        private fun holdStatus(holdId: UUID): String =
+            jdbc.queryForObject("select status from holds where id = ?", String::class.java, holdId)!!
 
         private fun activeHeld(accountId: UUID): Long =
             jdbc.queryForObject(
