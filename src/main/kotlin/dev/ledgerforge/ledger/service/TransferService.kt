@@ -169,7 +169,7 @@ class TransferTransaction(
         if (hold.accountId != request.sourceAccountId || hold.currencyCode != request.currencyCode) {
             throw HoldNotUsableException.notActive()
         }
-        if (hold.status == HoldStatus.EXPIRED || !hold.expiresAt.isAfter(now)) {
+        if (hold.status == HoldStatus.EXPIRED || (hold.status == HoldStatus.ACTIVE && !hold.expiresAt.isAfter(now))) {
             throw HoldNotUsableException.expired()
         }
         if (hold.status != HoldStatus.ACTIVE) throw HoldNotUsableException.notActive()

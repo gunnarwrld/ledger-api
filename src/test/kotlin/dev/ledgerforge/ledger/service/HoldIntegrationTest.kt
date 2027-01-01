@@ -217,6 +217,58 @@ class HoldIntegrationTest
         }
 
         @Test
+        fun `capturing a swept expired hold still returns HOLD_EXPIRED`() {
+            val source = createAccount("Source", 2_000)
+            val destination = createAccount("Destination", 0)
+            val holdId = holdId(postHold("swept", source, 1_500, ttlSeconds = 60))
+
+            clock.advance(Duration.ofSeconds(61))
+            expiryJob.sweep()
+            assertEquals("EXPIRED", statusOf(holdId))
+
+            val refused = postTransfer("swept-capture", source, destination, 100, holdId)
+            assertProblem(refused, HttpStatus.UNPROCESSABLE_ENTITY)
+            assertEquals("HOLD_EXPIRED", JsonPath.read(refused.body, "$.code"))
+            assertEquals(
+                "https://ledgerforge.dev/problems/hold-expired",
+                JsonPath.read(refused.body, "$.type"),
+            )
+            assertHoldInvariants()
+        }
+
+        @Test
+        fun `capturing a released or exhausted hold after its deadline returns HOLD_NOT_ACTIVE`() {
+            val source = createAccount("Source", 4_000)
+            val destination = createAccount("Destination", 0)
+            val releasedId = holdId(postHold("released", source, 800, ttlSeconds = 60))
+            val exhaustedId = holdId(postHold("exhausted", source, 1_000, ttlSeconds = 60))
+
+            assertEquals(HttpStatus.OK, postRelease(releasedId).statusCode)
+            assertEquals(HttpStatus.CREATED, postTransfer("exhaust", source, destination, 1_000, exhaustedId).statusCode)
+            assertEquals("RELEASED", statusOf(releasedId))
+            assertEquals("EXHAUSTED", statusOf(exhaustedId))
+
+            clock.advance(Duration.ofSeconds(61))
+
+            val releasedCapture = postTransfer("after-release-expiry", source, destination, 100, releasedId)
+            assertProblem(releasedCapture, HttpStatus.UNPROCESSABLE_ENTITY)
+            assertEquals("HOLD_NOT_ACTIVE", JsonPath.read(releasedCapture.body, "$.code"))
+            assertEquals(
+                "https://ledgerforge.dev/problems/hold-not-active",
+                JsonPath.read(releasedCapture.body, "$.type"),
+            )
+
+            val exhaustedCapture = postTransfer("after-exhaust-expiry", source, destination, 1, exhaustedId)
+            assertProblem(exhaustedCapture, HttpStatus.UNPROCESSABLE_ENTITY)
+            assertEquals("HOLD_NOT_ACTIVE", JsonPath.read(exhaustedCapture.body, "$.code"))
+            assertEquals(
+                "https://ledgerforge.dev/problems/hold-not-active",
+                JsonPath.read(exhaustedCapture.body, "$.type"),
+            )
+            assertHoldInvariants()
+        }
+
+        @Test
         fun `release restores available funds and is idempotent`() {
             val source = createAccount("Source", 2_000)
             val destination = createAccount("Destination", 0)
