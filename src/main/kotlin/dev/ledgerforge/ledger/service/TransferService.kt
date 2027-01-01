@@ -159,8 +159,8 @@ class TransferTransaction(
     ): Instant {
         val holdId = request.holdId
         if (holdId == null) {
-            val available = sourceBalanceMinor - holds.sumActiveRemaining(request.sourceAccountId)
-            if (available < request.amountMinor) throw InsufficientFundsException()
+            val available = sourceBalanceMinor.toBigDecimal() - holds.sumActiveRemaining(request.sourceAccountId)
+            if (available < request.amountMinor.toBigDecimal()) throw InsufficientFundsException()
             return lockedAt
         }
         val hold = holdTransaction.lockHold(holdId)

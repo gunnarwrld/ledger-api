@@ -393,6 +393,37 @@ class HoldIntegrationTest
         }
 
         @Test
+        fun `a hold that overflows the active sum is refused as insufficient funds`() {
+            val wallet = createAccount("Everyday", 100)
+            assertEquals(HttpStatus.CREATED, postHold("held-one", wallet, 1).statusCode)
+
+            val rejected = postHold("overflow-max", wallet, Long.MAX_VALUE)
+            assertProblem(rejected, HttpStatus.UNPROCESSABLE_ENTITY)
+            assertEquals(1L, countHolds())
+            assertEquals(1L, heldOf(wallet))
+
+            val reused = postHold("overflow-max", wallet, 10)
+            assertEquals(HttpStatus.CREATED, reused.statusCode, reused.body)
+            assertEquals(2L, countHolds())
+            assertHoldInvariants()
+        }
+
+        @Test
+        fun `postgres rejects overflowing active holds with the balance invariant`() {
+            val wallet = createAccount("Everyday", Long.MAX_VALUE)
+            insertActiveHold(wallet, Long.MAX_VALUE, "raw-max")
+
+            val failure =
+                assertThrows(DataAccessException::class.java) {
+                    insertActiveHold(wallet, 1, "raw-overflow")
+                }
+            val sql = sqlException(failure)
+            assertEquals("P0001", sql.sqlState, sql.message)
+            assertTrue("exceed posted balance" in sql.message.orEmpty(), sql.message)
+            assertEquals(1L, countHolds())
+        }
+
+        @Test
         fun `concurrent hold creations cannot reserve more than the posted balance`() {
             val wallet = createAccount("Everyday", 1_000)
             val responses =
@@ -675,6 +706,52 @@ class HoldIntegrationTest
         private fun remainingOf(holdId: UUID): Int = JsonPath.read(getHold(holdId).body, "$.remainingMinor")
 
         private fun statusOf(holdId: UUID): String = JsonPath.read(getHold(holdId).body, "$.status")
+
+        private fun insertActiveHold(
+            accountId: UUID,
+            amount: Long,
+            key: String,
+        ) {
+            jdbc.execute(
+                ConnectionCallback<Unit> { connection: Connection ->
+                    val previous = connection.autoCommit
+                    connection.autoCommit = false
+                    try {
+                        connection
+                            .prepareStatement(
+                                """
+                                insert into holds (
+                                    id, account_id, amount_minor, captured_minor, currency_code, status,
+                                    expires_at, created_at, idempotency_key, request_hash, version
+                                ) values (?, ?, ?, 0, 'SEK', 'ACTIVE', now() + interval '1 hour', now(), ?, ?, 0)
+                                """.trimIndent(),
+                            ).use { statement ->
+                                statement.setObject(1, UUID.randomUUID())
+                                statement.setObject(2, accountId)
+                                statement.setLong(3, amount)
+                                statement.setString(4, key)
+                                statement.setString(5, "a".repeat(64))
+                                statement.executeUpdate()
+                            }
+                        connection.commit()
+                    } catch (exception: Exception) {
+                        connection.rollback()
+                        throw exception
+                    } finally {
+                        connection.autoCommit = previous
+                    }
+                },
+            )
+        }
+
+        private fun sqlException(error: Throwable): java.sql.SQLException {
+            var current: Throwable? = error
+            while (current != null) {
+                if (current is java.sql.SQLException) return current
+                current = current.cause
+            }
+            throw AssertionError("expected a SQLException in $error")
+        }
 
         private fun countHolds(): Long = jdbc.queryForObject("select count(*) from holds", Long::class.java)!!
 

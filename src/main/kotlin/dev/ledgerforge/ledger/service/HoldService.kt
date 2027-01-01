@@ -147,7 +147,9 @@ class HoldTransaction(
         if (holds.countByAccountIdAndStatus(account.id, HoldStatus.ACTIVE) > properties.maxActivePerAccount) {
             throw HoldLimitExceededException("Account already has the maximum number of active holds")
         }
-        if (holds.sumActiveRemaining(account.id) > account.balanceMinor) throw InsufficientFundsException()
+        if (holds.sumActiveRemaining(account.id) > account.balanceMinor.toBigDecimal()) {
+            throw InsufficientFundsException()
+        }
         return HoldResponse.from(hold, now)
     }
 
