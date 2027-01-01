@@ -63,12 +63,12 @@ class HoldService(
         if (!transaction.accountExists(accountId)) throw AccountNotFoundException(accountId)
         val now = now()
         return holds
-            .findByAccountIdAndStatusOrderByCreatedAtDescIdDesc(
+            .findUnexpiredByAccountIdAndStatusOrderByCreatedAtDescIdDesc(
                 accountId,
                 HoldStatus.ACTIVE,
+                now,
                 PageRequest.of(0, properties.listLimit),
-            ).filter { it.expiresAt.isAfter(now) }
-            .map { HoldResponse.from(it, now) }
+            ).map { HoldResponse.from(it, now) }
     }
 
     private fun replayCommitted(

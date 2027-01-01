@@ -51,6 +51,7 @@ import kotlin.random.Random
         "spring.task.scheduling.enabled=false",
         "ledger.holds.sweep-interval=PT24H",
         "ledger.holds.max-active-per-account=20",
+        "ledger.holds.list-limit=2",
     ],
 )
 class HoldIntegrationTest
@@ -339,6 +340,65 @@ class HoldIntegrationTest
             assertEquals("RELEASED", JsonPath.read(released.body, "$.status"))
             assertEquals(400, JsonPath.read<Int>(released.body, "$.remainingMinor"))
             assertHoldInvariants()
+        }
+
+        @Test
+        fun `listing active holds keeps newest unexpired rows even when newer holds expired unswept`() {
+            val wallet = createAccount("Everyday", 5_000)
+            val older = holdId(postHold("older", wallet, 100, ttlSeconds = 3_600))
+            clock.advance(Duration.ofSeconds(1))
+            holdId(postHold("newer-a", wallet, 100, ttlSeconds = 30))
+            clock.advance(Duration.ofSeconds(1))
+            holdId(postHold("newer-b", wallet, 100, ttlSeconds = 30))
+
+            clock.advance(Duration.ofSeconds(31))
+            val listed = listHolds(wallet)
+            assertEquals(HttpStatus.OK, listed.statusCode, listed.body)
+            val ids = JsonPath.read<List<String>>(listed.body, "$[*].id")
+            assertEquals(listOf(older.toString()), ids)
+            assertEquals(listOf("ACTIVE"), JsonPath.read<List<String>>(listed.body, "$[*].status"))
+            assertHoldInvariants()
+        }
+
+        @Test
+        fun `listing active holds returns newest first up to the list limit`() {
+            val wallet = createAccount("Everyday", 5_000)
+            val first = holdId(postHold("first", wallet, 100, ttlSeconds = 3_600))
+            clock.advance(Duration.ofSeconds(1))
+            val second = holdId(postHold("second", wallet, 100, ttlSeconds = 3_600))
+            clock.advance(Duration.ofSeconds(1))
+            val third = holdId(postHold("third", wallet, 100, ttlSeconds = 3_600))
+
+            val listed = listHolds(wallet)
+            assertEquals(HttpStatus.OK, listed.statusCode, listed.body)
+            assertEquals(
+                listOf(third.toString(), second.toString()),
+                JsonPath.read<List<String>>(listed.body, "$[*].id"),
+            )
+            assertTrue(first.toString() !in JsonPath.read<List<String>>(listed.body, "$[*].id"))
+        }
+
+        @Test
+        fun `listing holds rejects unknown status and unknown accounts`() {
+            val wallet = createAccount("Everyday", 1_000)
+            val badStatusResponse = mvc.perform(get("/api/v1/accounts/$wallet/holds").param("status", "EXPIRED")).andReturn().response
+            val badStatus =
+                ResponseEntity.status(badStatusResponse.status).headers(
+                    HttpHeaders().apply {
+                        badStatusResponse.contentType?.let { contentType = MediaType.parseMediaType(it) }
+                    },
+                ).body(badStatusResponse.contentAsString)
+            assertProblem(badStatus, HttpStatus.BAD_REQUEST)
+
+            val missing = UUID.randomUUID()
+            val unknownResponse = mvc.perform(get("/api/v1/accounts/$missing/holds")).andReturn().response
+            val unknown =
+                ResponseEntity.status(unknownResponse.status).headers(
+                    HttpHeaders().apply {
+                        unknownResponse.contentType?.let { contentType = MediaType.parseMediaType(it) }
+                    },
+                ).body(unknownResponse.contentAsString)
+            assertProblem(unknown, HttpStatus.NOT_FOUND)
         }
 
         @Test
@@ -648,6 +708,11 @@ class HoldIntegrationTest
 
         private fun getHold(holdId: UUID): ResponseEntity<String> {
             val response = mvc.perform(get("/api/v1/holds/$holdId")).andReturn().response
+            return ResponseEntity.status(response.status).body(response.contentAsString)
+        }
+
+        private fun listHolds(accountId: UUID): ResponseEntity<String> {
+            val response = mvc.perform(get("/api/v1/accounts/$accountId/holds")).andReturn().response
             return ResponseEntity.status(response.status).body(response.contentAsString)
         }
 
