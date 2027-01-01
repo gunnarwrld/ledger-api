@@ -10,6 +10,22 @@ paths:
     post:
       operationId: createAccount
       summary: Create a wallet and optionally post its opening balance
+      description: >
+        Accepts an optional Idempotency-Key of 1 to 128 characters. The same key
+        with the same trimmed name, currency and opening balance returns the
+        original account with 201 and the same Location, and does not post again.
+        The replay body is the account as it is now, including posted, held and
+        available amounts after later transfers or holds. The same key with
+        different content returns 409. A refused request does not keep the key.
+        Without the header the call creates a new wallet every time.
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: false
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
       requestBody:
         required: true
         content:
@@ -22,7 +38,7 @@ paths:
               openingBalanceMinor: 250000
       responses:
         '201':
-          description: Account created
+          description: Account created, or the original account replayed as it is now
           headers:
             Location:
               schema:
@@ -33,6 +49,12 @@ paths:
                 $ref: '#/components/schemas/Account'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '409':
+          description: Idempotency key was used for a different request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
   /api/v1/accounts/{id}:
     get:
       operationId: getAccount

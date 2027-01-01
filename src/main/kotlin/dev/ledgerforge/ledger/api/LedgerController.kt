@@ -30,9 +30,10 @@ class LedgerController(
 ) {
     @PostMapping("/accounts")
     fun createAccount(
+        @RequestHeader(name = "Idempotency-Key", required = false) idempotencyKey: String?,
         @Valid @RequestBody request: CreateAccountRequest,
     ): ResponseEntity<AccountResponse> {
-        val account = accountService.create(request)
+        val account = accountService.create(request, idempotencyKey)
         return ResponseEntity.created(URI.create("/api/v1/accounts/${account.id}")).body(account)
     }
 
