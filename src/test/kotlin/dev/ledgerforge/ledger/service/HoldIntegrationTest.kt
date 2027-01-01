@@ -296,9 +296,48 @@ class HoldIntegrationTest
             clock.advance(Duration.ofSeconds(31))
             expiryJob.sweep()
 
+            assertEquals("EXPIRED", jdbc.queryForObject("select status from holds where id = ?", String::class.java, due))
+            assertEquals("ACTIVE", jdbc.queryForObject("select status from holds where id = ?", String::class.java, later))
             assertEquals("EXPIRED", statusOf(due))
             assertEquals("ACTIVE", statusOf(later))
             assertEquals(100L, heldOf(wallet))
+            assertHoldInvariants()
+        }
+
+        @Test
+        fun `GET of an unswept expired hold reports EXPIRED and leaves the stored row unchanged`() {
+            val wallet = createAccount("Everyday", 2_000)
+            val holdId = holdId(postHold("unswept", wallet, 500, ttlSeconds = 60))
+
+            clock.advance(Duration.ofSeconds(61))
+            val response = getHold(holdId)
+            assertEquals(HttpStatus.OK, response.statusCode, response.body)
+            assertEquals("EXPIRED", JsonPath.read(response.body, "$.status"))
+            assertEquals("ACTIVE", jdbc.queryForObject("select status from holds where id = ?", String::class.java, holdId))
+            assertEquals(0L, heldOf(wallet))
+            assertEquals(2_000L, availableOf(wallet))
+            assertHoldInvariants()
+        }
+
+        @Test
+        fun `GET after a capture or release returns the newest committed hold`() {
+            val source = createAccount("Source", 3_000)
+            val destination = createAccount("Destination", 0)
+            val capturedId = holdId(postHold("captured", source, 1_000))
+            val releasedId = holdId(postHold("released", source, 400))
+
+            assertEquals(HttpStatus.CREATED, postTransfer("partial", source, destination, 250, capturedId).statusCode)
+            val captured = getHold(capturedId)
+            assertEquals(HttpStatus.OK, captured.statusCode, captured.body)
+            assertEquals("ACTIVE", JsonPath.read(captured.body, "$.status"))
+            assertEquals(250, JsonPath.read<Int>(captured.body, "$.capturedMinor"))
+            assertEquals(750, JsonPath.read<Int>(captured.body, "$.remainingMinor"))
+
+            assertEquals(HttpStatus.OK, postRelease(releasedId).statusCode)
+            val released = getHold(releasedId)
+            assertEquals(HttpStatus.OK, released.statusCode, released.body)
+            assertEquals("RELEASED", JsonPath.read(released.body, "$.status"))
+            assertEquals(400, JsonPath.read<Int>(released.body, "$.remainingMinor"))
             assertHoldInvariants()
         }
 

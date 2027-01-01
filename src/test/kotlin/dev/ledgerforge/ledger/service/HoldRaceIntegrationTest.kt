@@ -328,6 +328,44 @@ open class HoldRaceIntegrationTest
         }
 
         @Test
+        fun `GET hold returns without waiting on a wallet write lock and sees a committed release`() {
+            val wallet = createAccount("Wallet", 1_000)
+            val holdId = createHold(wallet, 400)
+            val executor = Executors.newSingleThreadExecutor()
+            try {
+                dataSource.connection.use { blocker ->
+                    blocker.autoCommit = false
+                    blocker.prepareStatement("select id from accounts where id = ? for update").use { statement ->
+                        statement.setObject(1, wallet)
+                        statement.executeQuery().close()
+                    }
+                    val read =
+                        executor.submit<MockHttpServletResponse> {
+                            mvc.perform(get("/api/v1/holds/$holdId")).andReturn().response
+                        }
+                    val response = read.get(5, TimeUnit.SECONDS)
+                    assertEquals(200, response.status, response.contentAsString)
+                    assertEquals("ACTIVE", JsonPath.read(response.contentAsString, "$.status"))
+                    assertEquals(400, JsonPath.read<Int>(response.contentAsString, "$.remainingMinor"))
+
+                    blocker.prepareStatement(
+                        "update holds set status = 'RELEASED', resolved_at = now() where id = ?",
+                    ).use { statement ->
+                        statement.setObject(1, holdId)
+                        statement.executeUpdate()
+                    }
+                    blocker.commit()
+                }
+            } finally {
+                executor.shutdownNow()
+            }
+            val after = mvc.perform(get("/api/v1/holds/$holdId")).andReturn().response
+            assertEquals(200, after.status, after.contentAsString)
+            assertEquals("RELEASED", JsonPath.read(after.contentAsString, "$.status"))
+            assertEquals(400, JsonPath.read<Int>(after.contentAsString, "$.remainingMinor"))
+        }
+
+        @Test
         fun `a capture that waits on the wallet lock past expiry is refused`() {
             val source = createAccount("Source", 1_000)
             val destination = createAccount("Destination", 0)

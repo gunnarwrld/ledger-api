@@ -151,13 +151,10 @@ class HoldTransaction(
         return HoldResponse.from(hold, now)
     }
 
-    @Transactional(isolation = Isolation.READ_COMMITTED)
+    @Transactional(readOnly = true)
     fun get(id: UUID): HoldResponse {
         val hold = holds.findById(id).orElseThrow { HoldNotFoundException(id) }
-        locks.lockInOrder(listOf(hold.accountId))
-        holds.expireDue(hold.accountId, now())
-        val current = holds.findById(id).orElseThrow { HoldNotFoundException(id) }
-        return HoldResponse.from(current, now())
+        return HoldResponse.from(hold, now())
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
