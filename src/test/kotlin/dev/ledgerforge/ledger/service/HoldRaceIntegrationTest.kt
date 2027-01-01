@@ -41,6 +41,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.sql.DataSource
 
 /**
@@ -306,14 +307,25 @@ open class HoldRaceIntegrationTest
         fun `a hold replaced after the cutoff is not counted twice`(suffix: String) {
             val full = 5_000_000_000_000_000_000L
             val wallet = createAccount("Wallet", full)
-            createHold(wallet, full, ttlSeconds = 60, key = "expiring-full")
+            val expiredHold = createHold(wallet, full, ttlSeconds = 60, key = "expiring-full")
+            val replacementHold = AtomicReference<UUID>()
             val executor = Executors.newSingleThreadExecutor()
             try {
                 // The read has sampled its cutoff before expiry. Before its statement runs, the hold
                 // expires and a replacement for the full amount commits; creating it marks the old row EXPIRED.
                 HeldSumStatementInspector.beforeHeldSum.set {
                     clock.advance(Duration.ofSeconds(61))
-                    executor.submit<UUID> { createHold(wallet, full, ttlSeconds = 60, key = "replacement") }.get(30, TimeUnit.SECONDS)
+                    replacementHold.set(
+                        executor.submit<UUID> { createHold(wallet, full, ttlSeconds = 60, key = "replacement") }.get(30, TimeUnit.SECONDS),
+                    )
+                    assertEquals(
+                        "EXPIRED",
+                        jdbc.queryForObject("select status from holds where id = ?", String::class.java, expiredHold),
+                    )
+                    assertEquals(
+                        "ACTIVE",
+                        jdbc.queryForObject("select status from holds where id = ?", String::class.java, replacementHold.get()),
+                    )
                 }
 
                 val response = mvc.perform(get("/api/v1/accounts/$wallet$suffix")).andReturn().response
@@ -322,6 +334,14 @@ open class HoldRaceIntegrationTest
                 // Every committed state holds the full balance once. Both rows expire after the cutoff;
                 // counting both would be 10^19, past Long.MAX_VALUE.
                 assertAmounts(response.contentAsString, posted = full, held = full)
+                assertEquals(
+                    "EXPIRED",
+                    jdbc.queryForObject("select status from holds where id = ?", String::class.java, expiredHold),
+                )
+                assertEquals(
+                    "ACTIVE",
+                    jdbc.queryForObject("select status from holds where id = ?", String::class.java, replacementHold.get()),
+                )
             } finally {
                 executor.shutdownNow()
             }
