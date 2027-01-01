@@ -125,6 +125,10 @@ class HoldTransaction(
         }
         if (!accounts.existsById(request.accountId)) throw AccountNotFoundException(request.accountId)
 
+        val account = locks.lockInOrder(listOf(request.accountId)).getValue(request.accountId)
+        require(account.kind == AccountKind.CUSTOMER_WALLET) { "Holds are allowed only on customer wallets" }
+        require(account.currencyCode == request.currencyCode) { "Hold currency must match the account currency" }
+        // Sample time only after the wallet lock: a hold can expire while this create waits.
         val now = now()
         val hold =
             Hold(
@@ -139,10 +143,6 @@ class HoldTransaction(
                 requestHash = requestHash,
             )
         holds.saveAndFlush(hold)
-
-        val account = locks.lockInOrder(listOf(request.accountId)).getValue(request.accountId)
-        require(account.kind == AccountKind.CUSTOMER_WALLET) { "Holds are allowed only on customer wallets" }
-        require(account.currencyCode == request.currencyCode) { "Hold currency must match the account currency" }
         holds.expireDue(account.id, now)
         if (holds.countByAccountIdAndStatus(account.id, HoldStatus.ACTIVE) > properties.maxActivePerAccount) {
             throw HoldLimitExceededException("Account already has the maximum number of active holds")

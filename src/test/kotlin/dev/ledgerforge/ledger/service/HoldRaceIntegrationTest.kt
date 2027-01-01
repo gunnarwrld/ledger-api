@@ -33,6 +33,7 @@ import java.sql.Connection
 import java.sql.SQLException
 import java.time.Duration
 import java.time.Instant
+import java.time.temporal.ChronoUnit
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
@@ -747,5 +748,209 @@ class HoldRaceRepeatableReadDefaultIntegrationTest
         @Test
         fun `the datasource default really is repeatable read`() {
             assertEquals("repeatable read", jdbc.queryForObject("show transaction_isolation", String::class.java))
+        }
+    }
+
+/**
+ * A hold create that waits on the wallet row must sample the clock after that wait, so an
+ * expiry during the wait frees funds and the new hold keeps its full lifetime.
+ */
+@SpringBootTest
+@AutoConfigureMockMvc
+@Import(HoldTestClockConfiguration::class)
+@TestPropertySource(
+    properties = [
+        "spring.task.scheduling.enabled=false",
+        "ledger.holds.sweep-interval=PT24H",
+    ],
+)
+@Timeout(value = 60, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+class HoldCreateLockRaceIntegrationTest
+    @Autowired
+    constructor(
+        private val jdbc: JdbcTemplate,
+        private val mvc: MockMvc,
+        private val clock: MutableClock,
+        private val dataSource: DataSource,
+    ) {
+        @BeforeEach
+        fun reset() {
+            clock.set(Instant.parse("2026-06-01T00:00:00Z"))
+            jdbc.execute(
+                "TRUNCATE TABLE holds, idempotency_records, postings, journal_entries, accounts RESTART IDENTITY CASCADE",
+            )
+        }
+
+        @Test
+        fun `a hold created after waiting past another hold expiry uses the freed funds and the post-lock lifetime`() {
+            val wallet = createAccount("Wallet", 100)
+            createHold(wallet, 100, ttlSeconds = 60, key = "expiring-full")
+            val executor = Executors.newSingleThreadExecutor()
+            val ttlSeconds = 60L
+            val key = "after-wait"
+            try {
+                dataSource.connection.use { blocker ->
+                    val blockerPid = backendPid(blocker)
+                    blocker.autoCommit = false
+                    blocker.prepareStatement("select id from accounts where id = ? for update").use { statement ->
+                        statement.setObject(1, wallet)
+                        statement.executeQuery().close()
+                    }
+                    val create = executor.submit<MockHttpServletResponse> { postHold(key, wallet, 100, ttlSeconds) }
+                    awaitAnyBlockedBy(blockerPid, create)
+                    clock.advance(Duration.ofSeconds(61))
+                    val unlockedAt = clock.instant().truncatedTo(ChronoUnit.MICROS)
+                    blocker.commit()
+
+                    val response = create.get(30, TimeUnit.SECONDS)
+                    assertEquals(201, response.status, response.contentAsString)
+                    assertEquals(unlockedAt, Instant.parse(JsonPath.read(response.contentAsString, "$.createdAt")))
+                    assertEquals(
+                        unlockedAt.plusSeconds(ttlSeconds),
+                        Instant.parse(JsonPath.read(response.contentAsString, "$.expiresAt")),
+                    )
+                    val balance = mvc.perform(get("/api/v1/accounts/$wallet/balance")).andReturn().response
+                    assertEquals(200, balance.status, balance.contentAsString)
+                    assertEquals(100L, JsonPath.read<Number>(balance.contentAsString, "$.balanceMinor").toLong(), balance.contentAsString)
+                    assertEquals(100L, JsonPath.read<Number>(balance.contentAsString, "$.heldMinor").toLong(), balance.contentAsString)
+                    assertTrue(
+                        JsonPath.read<Number>(balance.contentAsString, "$.availableMinor").toLong() >= 0,
+                        balance.contentAsString,
+                    )
+                }
+            } finally {
+                executor.shutdownNow()
+            }
+
+            val replay = postHold(key, wallet, 100, ttlSeconds)
+            assertEquals(201, replay.status, replay.contentAsString)
+            assertEquals(
+                1L,
+                jdbc.queryForObject("select count(*) from holds where idempotency_key = ?", Long::class.java, key),
+            )
+        }
+
+        @Test
+        fun `two creates with one key that wait for the same wallet return one hold`() {
+            val wallet = createAccount("Wallet", 1_000)
+            val executor = Executors.newFixedThreadPool(2)
+            try {
+                dataSource.connection.use { blocker ->
+                    blocker.autoCommit = false
+                    blocker.prepareStatement("select id from accounts where id = ? for update").use { statement ->
+                        statement.setObject(1, wallet)
+                        statement.executeQuery().close()
+                    }
+                    val creates = List(2) { executor.submit<MockHttpServletResponse> { postHold("same-key", wallet, 600, 60) } }
+                    // Both have looked for the key and found nothing before either of them can insert.
+                    awaitWaitingOnLocks(2, creates)
+                    blocker.commit()
+
+                    val responses = creates.map { it.get(30, TimeUnit.SECONDS) }
+                    assertEquals(listOf(201, 201), responses.map { it.status }, responses.joinToString { it.contentAsString })
+                    assertEquals(1, responses.map { JsonPath.read<String>(it.contentAsString, "$.id") }.distinct().size)
+                }
+            } finally {
+                executor.shutdownNow()
+            }
+            assertEquals(1L, jdbc.queryForObject("select count(*) from holds", Long::class.java))
+        }
+
+        private fun awaitWaitingOnLocks(
+            expected: Long,
+            work: List<Future<*>>,
+        ) {
+            val deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos()
+            while (System.nanoTime() < deadline) {
+                check(work.none { it.isDone }) { "a create finished without waiting for the wallet" }
+                val waiting =
+                    jdbc.queryForObject(
+                        "select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'",
+                        Long::class.java,
+                    )!!
+                if (waiting >= expected) return
+                Thread.sleep(20)
+            }
+            error("fewer than $expected creates started waiting for the wallet")
+        }
+
+        private fun postHold(
+            key: String,
+            accountId: UUID,
+            amount: Long,
+            ttlSeconds: Long,
+        ) = mvc
+            .perform(
+                post("/api/v1/holds")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .header("Idempotency-Key", key)
+                    .content(
+                        """{"accountId":"$accountId","amountMinor":$amount,"currencyCode":"SEK","ttlSeconds":$ttlSeconds}""",
+                    ),
+            ).andReturn()
+            .response
+
+        private fun createAccount(
+            name: String,
+            opening: Long,
+        ): UUID {
+            val response =
+                mvc
+                    .perform(
+                        post("/api/v1/accounts")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""{"name":"$name","currencyCode":"SEK","openingBalanceMinor":$opening}"""),
+                    ).andReturn()
+                    .response
+            assertEquals(201, response.status, response.contentAsString)
+            return UUID.fromString(JsonPath.read(response.contentAsString, "$.id"))
+        }
+
+        private fun createHold(
+            accountId: UUID,
+            amount: Long,
+            ttlSeconds: Long,
+            key: String,
+        ) {
+            val response = postHold(key, accountId, amount, ttlSeconds)
+            assertEquals(201, response.status, response.contentAsString)
+        }
+
+        private fun backendPid(connection: Connection): Int =
+            connection.createStatement().use { statement ->
+                statement.executeQuery("select pg_backend_pid()").use { result ->
+                    result.next()
+                    result.getInt(1)
+                }
+            }
+
+        private fun awaitAnyBlockedBy(
+            blocker: Int,
+            work: Future<*>,
+        ) {
+            val deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos()
+            while (System.nanoTime() < deadline) {
+                check(!work.isDone) { "the work finished without waiting on backend $blocker: ${runCatching { work.get() }}" }
+                val blocked =
+                    jdbc.queryForObject(
+                        "select count(*) from pg_stat_activity where ? = any(pg_blocking_pids(pid))",
+                        Long::class.java,
+                        blocker,
+                    )!!
+                if (blocked > 0) return
+                Thread.sleep(20)
+            }
+            error("no backend started waiting on backend $blocker")
+        }
+
+        companion object {
+            @DynamicPropertySource
+            @JvmStatic
+            fun datasource(registry: DynamicPropertyRegistry) {
+                val postgres = PostgresTestcontainersConfiguration.container
+                registry.add("spring.datasource.url", postgres::getJdbcUrl)
+                registry.add("spring.datasource.username", postgres::getUsername)
+                registry.add("spring.datasource.password", postgres::getPassword)
+            }
         }
     }

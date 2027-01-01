@@ -107,7 +107,7 @@ curl -sS http://localhost:8080/api/v1/accounts/<account-id>/statement
 
 [![Coverage](.github/badges/coverage.svg)](https://github.com/gunnarwrld/ledger-api/actions/workflows/ci.yml)
 
-CI runs 74 test cases, counting each parametrized case. Five are unit tests for the journal and hold rules and need no database. The others are integration tests that start PostgreSQL 17 with Testcontainers and run the real Flyway migrations, triggers included, so Docker must be running.
+CI runs 79 test cases, counting each parametrized case. Five are unit tests for the journal and hold rules and need no database. The others are integration tests that start PostgreSQL 17 with Testcontainers and run the real Flyway migrations, triggers included, so Docker must be running.
 
 ```bash
 ./gradlew test
